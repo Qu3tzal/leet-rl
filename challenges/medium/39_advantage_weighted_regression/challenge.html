@@ -1,0 +1,136 @@
+<p>
+  Compute the policy-extraction loss of Advantage-Weighted Regression (AWR) and its
+  actor-critic successor AWAC (Advantage-Weighted Actor-Critic). Behavior cloning imitates every dataset action equally, and filtered
+  behavior cloning keeps only the best trajectories. AWR keeps every transition but weights its
+  log-likelihood by \(\exp(A / \beta)\): imitate the actions that turned out better than expected
+  more, and the worse ones less. AWR estimates the advantage \(A\) from Monte Carlo or
+  TD(\(\lambda\)) returns minus a learned value; AWAC estimates it with a Q-function trained by TD
+  updates. IQL reuses the same extraction step on top of an expectile value function. In all of
+  them this loss is the actor step of the training loop. After the value function or critic has
+  been updated, the weights are computed for a minibatch, and the weighted negative
+  log-likelihood is backpropagated into the policy.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(mean, log_std, actions, returns, values, q_data, q_pi, weights, loss, beta, max_weight, mode, B, D, M)</code> with the signature unchanged</li>
+  <li>Write the per-sample weights into <code>weights</code> (shape <code>[B]</code>) and the loss into <code>loss</code> (shape <code>[1]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The policy is a diagonal Gaussian: for sample <code>b</code>, \(\pi(\cdot \mid s_b) =
+  \mathcal{N}(\mu_b, \operatorname{diag}(\sigma_b^2))\) with \(\mu_b\) = <code>mean[b]</code> and
+  \(\log \sigma_b\) = <code>log_std[b]</code>. The log-likelihood of the dataset action
+  \(a_b\) = <code>actions[b]</code> is the full log-density, summed over the <code>D</code>
+  action dimensions and including the constant:
+</p>
+
+\[
+\ell_b = \log \pi(a_b \mid s_b) = \sum_{d=0}^{D-1} \left[ -\frac{1}{2}
+\left( \frac{a_{b,d} - \mu_{b,d}}{\sigma_{b,d}} \right)^2 - \log \sigma_{b,d} - \frac{1}{2}\log(2\pi) \right]
+\]
+
+<p>The weights depend on <code>mode</code> and on the temperature \(\beta\) = <code>beta</code>:</p>
+<ul>
+  <li>
+    <strong><code>mode</code> = 0 (AWR):</strong> \(A_b = \text{returns}_b - \text{values}_b\) and
+    \(w_b = \min\left(\exp(A_b / \beta),\ \text{max_weight}\right)\). Each weight is clipped
+    from above; <code>q_data</code> and <code>q_pi</code> are ignored.
+  </li>
+  <li>
+    <strong><code>mode</code> = 1 (AWAC):</strong> \(V_b = \frac{1}{M}\sum_{j=0}^{M-1}
+    \text{q_pi}_{b,j}\) estimates \(V(s_b)\) from \(M\) actions sampled from the current policy,
+    \(A_b = \text{q_data}_b - V_b\), and the weights are a softmax over the <em>batch</em>,
+    scaled by \(B\) so that they average exactly 1:
+    \[
+    w_b = B \cdot \frac{\exp(A_b / \beta)}{\sum_{b'=0}^{B-1} \exp(A_{b'} / \beta)}
+    \]
+    <code>returns</code>, <code>values</code> and <code>max_weight</code> are ignored. Nothing is
+    clipped.
+  </li>
+</ul>
+
+<p>The loss is the weighted negative log-likelihood, averaged over the batch:</p>
+
+\[
+\text{loss} = -\frac{1}{B} \sum_{b=0}^{B-1} w_b \, \ell_b
+\]
+
+<p>
+  Conventions: all tensors are row-major float32, so <code>mean[b, d]</code> is element
+  <code>b * D + d</code> and <code>q_pi[b, j]</code> is element <code>b * M + j</code>. The weights
+  are constants: in a training step they are detached, and the gradient reaches the policy only
+  through \(\ell_b\). Only the forward values are computed here. Within the constraints,
+  \(|A / \beta|\) can reach \(2 \times 10^6\), far beyond the point where <code>exp</code>
+  overflows float32 (88.7). No output may be infinite or NaN.
+</p>
+<p>
+  How this compares with the published code: both papers write the weight as
+  \(\exp(A / \beta)\) and drop the per-state normalizer \(Z(s)\). The official AWR implementation
+  also standardizes the advantages over the batch before exponentiating; that step is not part
+  of this challenge (it would apply to the <code>returns</code> and <code>values</code> you
+  receive). Mode 1 follows rlkit's AWAC trainer, which normalizes with
+  <code>softmax(score / beta, dim=0)</code>, multiplies by <code>len(weights)</code>, and
+  averages \(V\) over policy samples.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>D</code> = 2, <code>M</code> = 2, <code>beta</code> = 0.5 and
+  <code>max_weight</code> = 20:
+</p>
+
+\[
+\text{mean} = \begin{bmatrix} 0 & 0 \\ 0.5 & -0.5 \\ 1 & 2 \\ 0 & 1 \end{bmatrix}, \quad
+\text{log_std} = \begin{bmatrix} 0 & 0 \\ 0 & -1 \\ 0.5 & 0.5 \\ -0.5 & 0 \end{bmatrix}, \quad
+\text{actions} = \begin{bmatrix} 0 & 0 \\ 1.5 & -0.5 \\ 1 & 1 \\ 1 & 1 \end{bmatrix}, \quad
+\text{q_pi} = \begin{bmatrix} 0 & 2 \\ 0.5 & 0.5 \\ 3 & 1 \\ -1 & 0 \end{bmatrix}
+\]
+
+<pre>
+returns = [1.0, 2.0, 0.0, 3.0]
+values  = [1.0, 1.0, 1.0, 1.0]
+q_data  = [1.0, 0.5, 2.0, 0.0]
+</pre>
+
+<p>The log-likelihoods are the same in both modes:</p>
+<pre>
+log_prob = [-1.837877, -1.337877, -3.021817, -2.697018]
+</pre>
+
+<p>
+  With <code>mode</code> = 0: \(A = [0, 1, -1, 2]\), so \(\exp(A / \beta) = [1, 7.389056, 0.135335,
+  54.59815]\) and the last weight is clipped to 20.
+</p>
+<pre>
+weights = [1.0, 7.389056, 0.135335, 20.0]
+loss    = [16.518211]
+</pre>
+
+<p>
+  With <code>mode</code> = 1 on the same inputs: \(V = [1, 0.5, 2, -0.5]\) and
+  \(A = [0, 0, 0, 0.5]\), so the weights are \(4 \cdot [1, 1, 1, e] / (3 + e)\).
+</p>
+<pre>
+weights = [0.699511, 0.699511, 0.699511, 1.901468]
+loss    = [2.365890]
+</pre>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 1,048,576, 1 &le; <code>D</code> &le; 32 and 1 &le; <code>M</code> &le; 32</li>
+  <li><code>mode</code> is 0 or 1; 0.01 &le; <code>beta</code> &le; 10; 1 &le; <code>max_weight</code> &le; 10,000</li>
+  <li>&minus;6 &le; <code>log_std</code> &le; 2; |<code>mean</code>| and |<code>actions</code>| &le; 10; |<code>returns</code>|, |<code>values</code>|, |<code>q_data</code>| and |<code>q_pi</code>| &le; 10,000</li>
+  <li>All tensors are float32</li>
+  <li>Performance is measured with <code>B</code> = 1,048,576, <code>D</code> = 8, <code>M</code> = 8, <code>mode</code> = 1, <code>beta</code> = 1.0</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1910.00177">Advantage-Weighted Regression: Simple and Scalable Off-Policy Reinforcement Learning, Peng et al. (2019)</a></li>
+  <li><a href="https://arxiv.org/abs/2006.09359">AWAC: Accelerating Online Reinforcement Learning with Offline Datasets, Nair et al. (2020)</a></li>
+  <li><a href="https://arxiv.org/abs/2110.06169">Offline Reinforcement Learning with Implicit Q-Learning, Kostrikov et al. (2021)</a>, which uses the same policy extraction</li>
+  <li><a href="https://github.com/xbpeng/awr">xbpeng/awr</a> (<code>learning/awr_agent.py</code>) and <a href="https://github.com/rail-berkeley/rlkit">rlkit</a> (<code>rlkit/torch/sac/awac_trainer.py</code>), the authors' implementations</li>
+</ul>

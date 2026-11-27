@@ -1,0 +1,142 @@
+<p>
+  Compute the token-level policy loss that GRPO minimizes when it trains a language model with
+  reinforcement learning. For every prompt, GRPO samples a group of responses, scores them, and
+  normalizes the rewards within the group into one advantage per response, so no critic is needed.
+  Each gradient step then pushes the log-probability of every response token up or down in
+  proportion to its response's advantage, with PPO's clipped importance ratio keeping the update
+  close to the policy that generated the samples and a KL penalty keeping the model close to a
+  frozen reference model.
+  This loss runs over every token of every response in the batch, which in long-reasoning training
+  means millions of tokens per step, and how it averages those tokens changes what the model learns.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(log_probs, old_log_probs, ref_log_probs, advantages, mask, loss, eps_low, eps_high, beta, aggregation, B, L)</code> with the signature unchanged</li>
+  <li>Write the scalar loss into <code>loss</code>, of shape <code>[1]</code>. Only the value is required, not its gradient</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The batch holds <code>B</code> responses padded to <code>L</code> tokens, stored row-major:
+  element <code>[i, t]</code> is token <code>t</code> of response <code>i</code>. All log-probabilities
+  are natural logarithms of the probability of that sampled token:
+  <code>log_probs</code> \(\ell_{i,t}\) under the policy being trained, <code>old_log_probs</code>
+  \(\ell^{\text{old}}_{i,t}\) under the policy that sampled the batch, and <code>ref_log_probs</code>
+  \(\ell^{\text{ref}}_{i,t}\) under the frozen reference model. <code>advantages[i]</code> \(A_i\) is
+  shared by every token of response <code>i</code>. <code>mask[i, t]</code> \(m_{i,t}\) is 1 on
+  response tokens and 0 elsewhere (padding, or tool outputs in multi-turn rollouts). The ones of a
+  row need not be contiguous, and every row has at least one.
+</p>
+<p>
+  Positions with <code>mask</code> = 0 hold arbitrary finite values, possibly large enough for
+  \(\exp\) to overflow. They must not affect the loss in any way. For every token:
+</p>
+
+\[
+r_{i,t} = \exp\left(\ell_{i,t} - \ell^{\text{old}}_{i,t}\right)
+\]
+
+\[
+s_{i,t} = \min\Big(r_{i,t} A_i,\ \operatorname{clip}\big(r_{i,t},\ 1 - \epsilon_{\text{low}},\ 1 + \epsilon_{\text{high}}\big) A_i\Big)
+\]
+
+\[
+k_{i,t} = e^{\,\ell^{\text{ref}}_{i,t} - \ell_{i,t}} - \left(\ell^{\text{ref}}_{i,t} - \ell_{i,t}\right) - 1
+\]
+
+\[
+c_{i,t} = -\left(s_{i,t} - \beta\, k_{i,t}\right)
+\]
+
+<p>
+  where \(\operatorname{clip}(x, a, b) = \min(\max(x, a), b)\). \(s\) is PPO's pessimistic clipped
+  surrogate with DAPO's asymmetric "clip-higher" bounds (\(\epsilon_{\text{high}} \gt
+  \epsilon_{\text{low}}\) lets unlikely tokens grow more before clipping). \(k\) is the "k3"
+  estimator of \(\mathrm{KL}(\pi_\theta \,\|\, \pi_{\text{ref}})\) used by GRPO: unbiased on tokens
+  sampled from \(\pi_\theta\), and never negative. Nothing is clamped beyond the clip shown: no
+  dual clip of negative advantages, and no cap on \(k\). With \(n_i = \sum_t m_{i,t} \ge 1\) response
+  tokens in row \(i\), <code>aggregation</code> selects how the token losses are averaged:
+</p>
+
+\[
+\text{aggregation} = 0 \text{ (GRPO)}: \quad \text{loss} = \frac{1}{B} \sum_{i=0}^{B-1} \frac{1}{n_i} \sum_{t} m_{i,t}\, c_{i,t}
+\]
+
+\[
+\text{aggregation} = 1 \text{ (DAPO token-level)}: \quad \text{loss} = \frac{\sum_{i} \sum_{t} m_{i,t}\, c_{i,t}}{\sum_{i} n_i}
+\]
+
+<p>
+  <strong>Why the aggregation matters.</strong> In mode 0 every response carries the same total
+  weight, so each of its tokens weighs \(1 / (B\, n_i)\): tokens of long responses count less. A
+  long wrong answer (\(A_i \lt 0\)) therefore has its penalty diluted over many tokens, while a
+  short correct one gets the strongest push per token. Over training this biases the model
+  towards long incorrect responses and lets repetitive or rambling patterns in long outputs go
+  under-penalized (the length bias analyzed by Dr. GRPO). Mode 1 gives every response token of the
+  batch the same weight \(1 / \sum_i n_i\), so a long response contributes in proportion to its
+  length; DAPO adopts it for long chain-of-thought training.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>L</code> = 4, <code>advantages</code> = [1, -1],
+  <code>eps_low</code> = 0.2, <code>eps_high</code> = 0.3, <code>beta</code> = 0.1 and
+  <code>aggregation</code> = 0:
+</p>
+
+\[
+\text{log_probs} = \begin{bmatrix} -1 & -0.75 & -0.5 & -2 \\ -0.5 & -1.5 & 3 & 0 \end{bmatrix}, \quad
+\text{old_log_probs} = \begin{bmatrix} -1 & -1 & -1 & -1.5 \\ -1 & -1 & -4 & 0 \end{bmatrix}
+\]
+
+\[
+\text{ref_log_probs} = \begin{bmatrix} -1 & -1 & -1 & -1 \\ -0.5 & -1 & 9 & 0 \end{bmatrix}, \quad
+\text{mask} = \begin{bmatrix} 1 & 1 & 1 & 1 \\ 1 & 1 & 0 & 0 \end{bmatrix}
+\]
+
+<p>The last two tokens of response 1 are padding and are ignored. The response tokens give:</p>
+
+\[
+r = \begin{bmatrix} 1 & 1.284025 & 1.648721 & 0.606531 \\ 1.648721 & 0.606531 & \cdot & \cdot \end{bmatrix}, \quad
+s = \begin{bmatrix} 1 & 1.284025 & 1.3 & 0.606531 \\ -1.648721 & -0.8 & \cdot & \cdot \end{bmatrix}
+\]
+
+\[
+k = \begin{bmatrix} 0 & 0.028801 & 0.106531 & 0.718282 \\ 0 & 0.148721 & \cdot & \cdot \end{bmatrix}, \quad
+c = \begin{bmatrix} -1 & -1.281145 & -1.289347 & -0.534703 \\ 1.648721 & 0.814872 & \cdot & \cdot \end{bmatrix}
+\]
+
+<p>
+  The ratio \(e^{0.25} = 1.284025\) is inside \([0.8, 1.3]\) thanks to the higher upper bound (a
+  symmetric clip at 0.2 would cap it at 1.2). For \(A = 1\) the minimum keeps the smaller of the
+  two terms (1.3 for the high ratio, the unclipped 0.606531 for the low one); for \(A = -1\) the
+  signs flip. The token means are \(-4.105195 / 4 = -1.026299\) and \(2.463593 / 2 = 1.231797\), so
+</p>
+<pre>
+loss = [0.102749]
+</pre>
+<p>
+  With <code>aggregation</code> = 1 the same inputs give \((-4.105195 + 2.463593) / 6 =
+  -0.273600\): the short negative response no longer outweighs the long positive one.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 4,096, 1 &le; <code>L</code> &le; 32,768 and <code>B</code> &times; <code>L</code> &le; 16,777,216</li>
+  <li><code>log_probs</code>, <code>old_log_probs</code>, <code>ref_log_probs</code> and <code>advantages</code> are float32; <code>mask</code> is uint8 (0 or 1), with at least one 1 per row</li>
+  <li>Where <code>mask</code> = 1: all three log-probabilities lie in [-120, 0], \(|\ell - \ell^{\text{old}}| \le 5\) and \(|\ell^{\text{ref}} - \ell| \le 5\). Where <code>mask</code> = 0 they are arbitrary finite values</li>
+  <li>|<code>advantages</code>| &le; 10, 0 &le; <code>eps_low</code> &lt; 1, 0 &le; <code>eps_high</code> &le; 10, 0 &le; <code>beta</code> &le; 10, and <code>aggregation</code> is 0 or 1</li>
+  <li>Performance is measured with <code>B</code> = 1,024, <code>L</code> = 16,384, <code>eps_low</code> = 0.2, <code>eps_high</code> = 0.28, <code>beta</code> = 0.04, <code>aggregation</code> = 0, and right-padded responses whose lengths are uniform in 1..16,384</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/2402.03300">DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models, Shao et al. (2024)</a>: introduces GRPO</li>
+  <li><a href="https://arxiv.org/abs/2503.14476">DAPO: An Open-Source LLM Reinforcement Learning System at Scale, Yu et al. (2025)</a>: clip-higher and the token-level loss</li>
+  <li><a href="https://arxiv.org/abs/2503.20783">Understanding R1-Zero-Like Training: A Critical Perspective, Liu et al. (2025)</a>: Dr. GRPO and the length bias of the per-sequence mean</li>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="http://joschu.net/blog/kl-approx.html">Approximating KL Divergence, John Schulman (2020)</a>: the k1, k2 and k3 estimators</li>
+  <li>Implementations: <a href="https://github.com/volcengine/verl">verl</a> (<code>verl/trainer/ppo/core_algos.py</code>: <code>kl_penalty</code> with <code>low_var_kl</code>, and <code>agg_loss</code> with <code>seq-mean-token-mean</code> and <code>token-mean</code>) and <a href="https://github.com/huggingface/trl">TRL</a> (<code>GRPOTrainer</code>)</li>
+</ul>

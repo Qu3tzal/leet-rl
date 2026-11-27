@@ -1,0 +1,131 @@
+<p>
+  Compute Generalized Advantage Estimation (GAE) for a few environments and very long rollouts.
+  After every rollout, PPO turns the rewards and the critic's value predictions into
+  <em>advantages</em> (how much better each action was than expected) and <em>returns</em> (the
+  critic's regression targets). With a handful of environments collecting millions of steps each,
+  or one long trajectory, the usual one-thread-per-environment loop leaves almost the whole GPU
+  idle, so this challenge needs parallelism over time. The rollout also follows Gymnasium's
+  distinction between an episode that <em>terminated</em> (it reached a terminal state, whose
+  value is 0) and one that was <em>truncated</em> (a time limit cut it off, and the cut-off state
+  still has a value). Treating a time limit as a terminal state biases the critic. Rollouts are
+  stored time-major: element <code>[t, n]</code> is step <code>t</code> of environment
+  <code>n</code>.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(rewards, values, terminated, truncated, final_values, last_values, advantages, returns, gamma, lam, T, N)</code> with the signature unchanged</li>
+  <li>Write the advantages into <code>advantages</code> and the returns into <code>returns</code>, both of shape <code>[T, N]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The flags of step <code>t</code> describe what happened <em>after</em> that step, in environment
+  <code>n</code>:
+</p>
+<ul>
+  <li>
+    <code>terminated[t, n] = 1</code>: the episode reached a terminal state. The value of that
+    state is 0 by definition: nothing is bootstrapped.
+  </li>
+  <li>
+    <code>truncated[t, n] = 1</code>: the episode was cut off by a time limit. The environment was
+    reset, so row <code>t + 1</code> belongs to a new episode, and
+    <code>final_values[t, n]</code> is the critic's value of the true next observation, the one
+    the episode was cut off at.
+  </li>
+  <li>
+    Both flags set: <strong>terminated wins</strong>. Nothing is bootstrapped and
+    <code>final_values[t, n]</code> is ignored.
+  </li>
+  <li>
+    <code>final_values[t, n]</code> is meaningful only where <code>truncated[t, n] = 1</code>.
+    Everywhere else it holds arbitrary values, including NaN and &plusmn;infinity, which must not
+    affect the result.
+  </li>
+  <li>
+    <code>last_values[n]</code> is the value of the observation reached after the final step
+    <code>T - 1</code>. It is used only if that step has neither flag set.
+  </li>
+</ul>
+<p>
+  For every environment, write \(V_t\) for <code>values[t]</code>, and \(V'_t\) for the value of
+  the state that follows step \(t\):
+</p>
+
+\[
+V'_t = \begin{cases}
+\text{final_values}_t & \text{if } \text{truncated}_t = 1 \\
+\text{last_values} & \text{else if } t = T - 1 \\
+V_{t+1} & \text{otherwise}
+\end{cases}
+\]
+
+\[
+\delta_t = r_t + \gamma \, (1 - \text{terminated}_t) \, V'_t - V_t
+\]
+
+\[
+A_t = \delta_t + \gamma \lambda \, (1 - \text{terminated}_t)(1 - \text{truncated}_t) \, A_{t+1},
+\qquad A_T = 0
+\]
+
+\[
+\text{returns}_t = A_t + V_t
+\]
+
+<p>
+  Either flag cuts the carry, because row \(t + 1\) starts a new episode. The flags differ only in
+  the bootstrap. Within an episode, \(A_t = \sum_{k \ge 0} (\gamma\lambda)^k \delta_{t+k}\) up to
+  the episode's last step.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>T</code> = 4, <code>N</code> = 2, <code>gamma</code> = 0.5, <code>lam</code> = 0.5 and
+  <code>last_values</code> = [2.0, 4.0]:
+</p>
+
+\[
+\text{rewards} = \begin{bmatrix} 1 & 2 \\ 2 & 0 \\ 0 & 1 \\ 1 & 2 \end{bmatrix}, \quad
+\text{values} = \begin{bmatrix} 2 & 1 \\ 1 & 2 \\ 2 & 2 \\ 1 & 1 \end{bmatrix}, \quad
+\text{terminated} = \begin{bmatrix} 0 & 1 \\ 0 & 0 \\ 0 & 1 \\ 0 & 0 \end{bmatrix}, \quad
+\text{truncated} = \begin{bmatrix} 0 & 1 \\ 1 & 0 \\ 0 & 0 \\ 0 & 0 \end{bmatrix}
+\]
+
+\[
+\text{final_values} = \begin{bmatrix} \text{NaN} & 8 \\ 4 & \text{NaN} \\ \text{NaN} & \text{NaN} \\ \text{NaN} & \text{NaN} \end{bmatrix}
+\]
+
+\[
+\text{advantages} = \begin{bmatrix} 0.25 & 1 \\ 3 & -1.25 \\ -1.25 & -1 \\ 1 & 3 \end{bmatrix}, \quad
+\text{returns} = \begin{bmatrix} 2.25 & 2 \\ 4 & 0.75 \\ 0.75 & 1 \\ 2 & 4 \end{bmatrix}
+\]
+
+<p>
+  In environment 0 the episode is truncated after <code>t</code> = 1, so
+  \(\delta_1 = 2 + 0.5 \cdot 4 - 1 = 3\) bootstraps from <code>final_values</code>, not from
+  \(V_2 = 2\), and \(A_1 = \delta_1\) does not see \(A_2\). Step 0 belongs to the same episode,
+  so \(A_0 = (1 + 0.5 \cdot 1 - 2) + 0.25 \cdot 3 = 0.25\). In environment 1, step 0 has both
+  flags: terminated wins, so \(\delta_0 = 2 - 1 = 1\) ignores <code>final_values</code> = 8. Step 2
+  terminates: \(\delta_2 = 1 - 2 = -1\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>T</code> &le; 8,388,608, 1 &le; <code>N</code> &le; 64 and <code>T</code> &times; <code>N</code> &le; 16,777,216</li>
+  <li>0 &le; <code>gamma</code> &le; 1, 0 &le; <code>lam</code> &le; 1, and \(\gamma\lambda \le 0.99\) unless <code>T</code> &le; 64</li>
+  <li><code>rewards</code>, <code>values</code>, <code>final_values</code> and <code>last_values</code> are float32; <code>terminated</code> and <code>truncated</code> are uint8 (0 or 1)</li>
+  <li><code>rewards</code>, <code>values</code>, <code>last_values</code>, and <code>final_values</code> where <code>truncated</code> = 1, are at most 100 in absolute value</li>
+  <li>Performance is measured with <code>T</code> = 4,194,304, <code>N</code> = 4, <code>gamma</code> = 0.999, <code>lam</code> = 0.95, with about 2 terminations and 1 truncation per 10,000 steps</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1506.02438">High-Dimensional Continuous Control Using Generalized Advantage Estimation, Schulman et al. (2015)</a></li>
+  <li><a href="https://arxiv.org/abs/1712.00378">Time Limits in Reinforcement Learning, Pardo et al. (2018)</a>: why truncations must bootstrap</li>
+  <li><a href="https://arxiv.org/abs/2407.17032">Gymnasium: A Standard Interface for Reinforcement Learning Environments, Towers et al. (2024)</a>: the <code>terminated</code> / <code>truncated</code> API</li>
+  <li><a href="https://arxiv.org/abs/1709.04057">Parallelizing Linear Recurrent Neural Nets Over Sequence Length, Martin &amp; Cundy (2018)</a>: linear recurrences as parallel scans</li>
+  <li><a href="https://github.com/DLR-RM/stable-baselines3/blob/master/stable_baselines3/common/on_policy_algorithm.py">Stable-Baselines3, <code>on_policy_algorithm.py</code></a>: bootstrapping truncated episodes with the value of the terminal observation</li>
+</ul>

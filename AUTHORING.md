@@ -18,7 +18,6 @@ challenges/<easy|medium|hard>/<id>_<snake_case_name>/
 ├── editorial.html        # hints, then the optimized approach (HTML fragment)
 ├── solution/
 │   ├── solution.pytorch.py   # required
-│   ├── solution.triton.py    # expected (Triton or CUDA, ideally both)
 │   ├── solution.cu           # expected
 │   └── solution.jax.py       # optional
 └── starter/              # optional overrides; starters are generated from the signature
@@ -54,9 +53,10 @@ e.g. running statistics). Scalars are always `"in"`. Prefer `int32` over `int64`
 lazy random specs (`Normal((T, N))`, `Uniform(...)`, `Integers(shape, low, high)`,
 `Bernoulli(shape, p, dtype="uint8")`, `Constant(...)`) and Python scalars, with `Empty(shape, dtype)`
 for outputs. The runner seeds the RNG before materializing each functional test, so lazy specs are
-reproducible. Generators must use `self.device`, never a hard-coded `"cuda"`. A generator may build
-real tensors itself (for constrained inputs, such as valid probability distributions or inputs kept
-away from a threshold); keep that fast, because the performance test is regenerated for every run.
+reproducible; it also seeds before calling the generators. Generators must use `self.device`, never
+a hard-coded `"cuda"`. A generator may build real tensors itself (for constrained inputs, such as
+valid probability distributions or inputs kept away from a threshold); keep that fast, because the
+performance test is regenerated for every run.
 
 **The reference implementation**
 - asserts shapes and dtypes, then computes the answer clearly and correctly. It is the definition,
@@ -100,7 +100,9 @@ memory including the reference.** The GPU on this machine is shared with other w
 
 An HTML fragment rendered with MathJax (`\( \)` inline, `\[ \]` display). The browser parses the
 HTML before MathJax sees it, so inside math write `\lt` / `\gt` (or `&lt;`), never a bare `<`
-(`a<b` opens a `<b>` tag). Sections, in order:
+(`a<b` opens a `<b>` tag). Inside `\text{}` write underscores bare (`\text{log_probs}`): `\_`
+shows a literal backslash there (math mode, e.g. `\operatorname{log\_softmax}`, is fine).
+Sections, in order:
 
 1. A `<p>` (no heading) saying what to compute **and where it sits in the RL algorithm**: which
    algorithm, which step of its loop, why it matters. This is a teaching site; two or three
@@ -141,15 +143,14 @@ Each solution file is complete and runnable, starts like the generated starter (
 the same parameter comment above `solve`), and is commented where the technique is not obvious:
 these files are teaching material. `solution.pytorch.py` shows the best pure-PyTorch approach
 (vectorization, fusion, avoiding host syncs and launches, `torch.compile` where it helps).
-`solution.triton.py` and `solution.cu` show a hand-written kernel. A JAX solution is welcome when
+`solution.cu` shows a hand-written kernel. A JAX solution is welcome when
 JAX has a natural idiom for the problem (`lax.associative_scan`, `vmap`, `segment_sum`).
 
 All solutions must pass `scripts/validate.py --stress 5`, and the best should be **substantially**
 faster than the reference (10&times; or more is typical; explain it in the editorial if not).
 
 **Precision traps**: the runner disables TF32 for cuBLAS/cuDNN, so float32 `torch.matmul` is true
-fp32. Triton's `tl.dot` uses TF32 by default and is then ~1e-3 accurate: pass
-`input_precision="ieee"` when the tolerance needs it.
+fp32.
 
 ## Conventions
 
@@ -189,7 +190,7 @@ before saving it in `solution/`, run it through the real runner:
 ```bash
 .venv/bin/python scripts/run_solution.py challenges/medium/10_generalized_advantage_estimation /tmp/mutant.py
 # --mode functional (default: example + functional tests, no timing) | run | submit | stress
-# --language pytorch|triton|cuda|jax (otherwise guessed from the file name)
+# --language pytorch|cuda|jax (otherwise guessed from the file name)
 ```
 
 **The GPU is shared, so it is locked** (`scripts/gpu_lock.py`). Timed and large-memory work holds
@@ -216,5 +217,5 @@ process running in the background.
 - [ ] `challenge.html`: context paragraph, requirements, exact definition, example matching the
       example test, constraints with the performance bullet, references
 - [ ] `editorial.html`: hints, bottleneck and floor, stepwise approach, measured table, pitfalls
-- [ ] Solutions: PyTorch plus Triton and/or CUDA, commented, all pass `validate.py --stress 5`
+- [ ] Solutions: PyTorch and CUDA (JAX where natural), commented, all pass `validate.py --stress 5`
 - [ ] `ruff format` and `ruff check` are clean

@@ -3,13 +3,31 @@
 A local, LeetCode-style site for learning to implement the popular reinforcement learning
 algorithms *fast*. Every challenge is one hot path of a real algorithm (GAE for PPO, the C51
 projection, V-trace, PUCT selection, the GRPO loss, a vectorized environment step, ...): you write
-`solve` in **PyTorch, Triton, CUDA or JAX**, it is checked against a reference implementation and
+`solve` in **PyTorch, CUDA or JAX**, it is checked against a reference implementation and
 timed on this machine's GPU, and you see how many times faster it is than the reference. Each
 challenge has an editorial with progressive hints, the optimized approach and working solutions in
 several languages.
 
 Modelled on [LeetGPU Local](https://github.com/Qu3tzal/open-leetgpu-interface), with challenges
 written for this project.
+
+## Challenges
+
+40 challenges (12 easy, 23 medium, 5 hard), by the algorithm they come from:
+
+| Algorithm | Challenges |
+|---|---|
+| REINFORCE, with a baseline, with importance sampling | Discounted Returns, REINFORCE with Baseline, Importance-Weighted REINFORCE |
+| Actor-critic, PPO | Generalized Advantage Estimation, Long-Horizon GAE, PPO Actor-Critic Loss, Fused PPO Policy Gradient, PPO Update Step, Running Observation Normalization, Gumbel-Max Categorical Sampling |
+| TRPO | Natural Gradient via Conjugate Gradient |
+| IMPALA | V-trace Targets |
+| Q-learning, DQN, Double DQN | Tabular Q-Learning, Epsilon-Greedy Action Selection, Double DQN Loss, N-Step Replay Targets, Sum-Tree Prioritized Replay, Atari Frame Preprocessing |
+| Distributional RL (C51, QR-DQN/IQN) | C51 Categorical Projection, Quantile Huber Loss |
+| DDPG, TD3, SAC | Deterministic Policy Gradient, TD3 Target Policy Smoothing, Soft Actor-Critic Losses, Squashed Gaussian Policy |
+| Offline RL: behavior cloning, AWR, AWAC, IQL, CQL, TD3+BC | Filtered Behavior Cloning, Advantage-Weighted Regression (AWR and AWAC), IQL Expectile Loss and AWR Weights, Conservative Q-Learning Penalty, TD3+BC Actor Loss |
+| RL for LLMs (GRPO, RLOO) | Group-Relative Advantages, Token Log-Probs and Entropy, Fused LM-Head Log-Probs, GRPO Loss with KL Penalty |
+| Planning and model-based RL | Batched Value Iteration, Batched PUCT Selection, MCTS Value Backup, Cross-Entropy Method Update, Symlog Two-Hot Critic Loss |
+| Environments, multi-agent RL | Vectorized CartPole Step, QMIX Mixing Network |
 
 ## Run
 
@@ -27,7 +45,7 @@ uv pip install --python .venv/bin/python torch "jax[cuda12]" numpy ruff
 ```
 
 CUDA solutions are compiled with the newest `nvcc` under `/usr/local/cuda*/bin` (override with the
-`NVCC` environment variable). Triton comes with PyTorch.
+`NVCC` environment variable), by the site and by `scripts/validate.py` alike.
 
 ## How it works
 

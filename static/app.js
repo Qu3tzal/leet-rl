@@ -1,5 +1,5 @@
 const MONACO = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.2/min';
-const LANG_LABEL = { pytorch: 'PyTorch', triton: 'Triton', cuda: 'CUDA', jax: 'JAX' };
+const LANG_LABEL = { pytorch: 'PyTorch', cuda: 'CUDA', jax: 'JAX' };
 const $ = (selector) => document.querySelector(selector);
 const esc = (s) => s.replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
 const api = (path) => fetch(path).then((r) => (r.ok ? r.json() : Promise.reject(r)));

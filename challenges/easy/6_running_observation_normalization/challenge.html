@@ -1,0 +1,124 @@
+<p>
+  Update running per-feature statistics with a batch of observations, then normalize the batch with
+  them. PPO for continuous control almost always feeds its networks normalized observations
+  \((x - \mu) / \sigma\), clipped: raw features such as positions, joint velocities and contact
+  forces differ by orders of magnitude, and observation normalization is one of the implementation
+  details that matter most for on-policy agents. The mean \(\mu\) and variance \(\sigma^2\) are
+  estimated online, over every observation seen so far: at each environment step, the new batch
+  (one observation per parallel environment) is merged into the running statistics with Chan et
+  al.'s parallel formula, and the batch is normalized with the result. This is Stable-Baselines3's
+  <code>VecNormalize</code> (Gymnasium's <code>NormalizeObservation</code> is the same without the
+  clip), built on the <code>RunningMeanStd</code> found in most PPO codebases. It runs on every
+  step of the rollout, and with GPU simulators stepping thousands of environments at once, the
+  batch is large.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(obs, mean, var, count, normalized, clip, eps, B, D)</code> with the signature unchanged</li>
+  <li><code>mean</code>, <code>var</code> (shape <code>[D]</code>) and <code>count</code> (shape <code>[1]</code>) hold the running statistics on entry: update them in place</li>
+  <li>Write the normalized batch into <code>normalized</code>, of shape <code>[B, D]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>obs</code> is row-major <code>[B, D]</code>: row <code>b</code> is the observation of
+  environment <code>b</code>, column <code>d</code> is feature <code>d</code>. Statistics are per
+  feature. <code>mean[d]</code> and <code>var[d]</code> are the mean \(\mu_d\) and the
+  <em>population</em> variance \(\sigma_d^2\) of the \(n\) = <code>count</code> observations seen so
+  far. \(n\) is a float and need not be an integer: Stable-Baselines3 starts from \(\mu = 0\),
+  \(\sigma^2 = 1\), \(n = 10^{-4}\), a tiny pseudo-count that acts as a prior.
+</p>
+<p>First the moments of the batch, for every feature \(d\) (population variance: divide by \(B\), not \(B - 1\)):</p>
+
+\[
+\bar{x}_d = \frac{1}{B} \sum_{b=0}^{B-1} \text{obs}_{b,d}, \qquad
+s_d^2 = \frac{1}{B} \sum_{b=0}^{B-1} \left(\text{obs}_{b,d} - \bar{x}_d\right)^2
+\]
+
+<p>Then the merge with the running statistics:</p>
+
+\[
+\delta_d = \bar{x}_d - \mu_d, \qquad n' = n + B, \qquad
+\mu'_d = \mu_d + \delta_d \, \frac{B}{n'}, \qquad
+\sigma'^2_d = \frac{\sigma_d^2 \, n + s_d^2 \, B + \delta_d^2 \, n B / n'}{n'}
+\]
+
+<p>Finally the batch is normalized with the <em>updated</em> statistics, and clipped (\(\varepsilon\) = <code>eps</code>):</p>
+
+\[
+\text{normalized}_{b,d} = \min\!\left(\max\!\left(\frac{\text{obs}_{b,d} - \mu'_d}{\sqrt{\sigma'^2_d + \varepsilon}}, \; -\text{clip}\right), \; \text{clip}\right)
+\]
+
+<p>
+  On return, <code>mean</code> = \(\mu'\), <code>var</code> = \(\sigma'^2\) (without
+  \(\varepsilon\)) and <code>count</code> = \(n'\). In terms of \(M_2 = n\sigma^2\), the sum of
+  squared deviations, the merge reads \(M_2' = M_{2} + M_{2,\text{batch}} + \delta^2 n B / n'\): it
+  gives exactly the mean and variance of the old observations and the batch together, and it
+  combines any two disjoint sets of rows the same way.
+</p>
+<p>
+  Compute the moments in a numerically stable way. Features can sit far from zero compared with
+  their spread (the tests include \(10^4 + \mathcal{N}(0, 1)\)), where \(E[x^2] - E[x]^2\) in
+  float32 loses every digit. The statistics are stored in float32 here (Stable-Baselines3 keeps
+  them in float64).
+</p>
+<p>
+  <strong>Checking.</strong> Every output is compared with absolute and relative tolerances of
+  \(10^{-4}\). For <code>normalized</code>, feature \(d\) also gets an extra absolute slack of
+  \(2^{-17} (|\mu_d| + |\mu'_d|) / \sqrt{\sigma'^2_d + \varepsilon}\): float32 resolves a mean of
+  magnitude \(|\mu|\) only to about \(|\mu| \cdot 2^{-24}\), and the normalization divides that
+  rounding error by the standard deviation. The slack only matters when a mean sits thousands of
+  standard deviations away from zero.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>D</code> = 2, <code>clip</code> = 2, <code>eps</code> =
+  10<sup>-8</sup>, <code>mean</code> = [-2, 1], <code>var</code> = [4, 1], <code>count</code> = [4]
+  and
+</p>
+
+\[
+\text{obs} = \begin{bmatrix} -4 & -4 \\ 0 & 0 \\ 4 & 1 \\ 8 & 3 \end{bmatrix}
+\]
+
+<p>
+  the batch has \(\bar{x}\) = [2, 0] and \(s^2\) = [20, 6.5], so \(\delta\) = [4, -1] and \(n'\) =
+  8. Then \(\mu'\) = [-2 + 4 &middot; 4/8, 1 - 4/8] = [0, 0.5] and \(\sigma'^2\) = [(16 + 80 + 32) / 8,
+  (4 + 26 + 2) / 8] = [16, 4]. The outputs are:
+</p>
+<pre>
+mean  = [0.0, 0.5]
+var   = [16.0, 4.0]
+count = [8.0]
+</pre>
+
+\[
+\text{normalized} = \begin{bmatrix} -1 & -2 \\ 0 & -0.25 \\ 1 & 0.25 \\ 2 & 1.25 \end{bmatrix}
+\]
+
+<p>
+  Feature 1 of row 0 normalizes to (-4 - 0.5) / 2 = -2.25 and is clipped to -2; feature 0 of row 3
+  normalizes to \(8 / \sqrt{16 + \varepsilon}\), just under 2, and is kept (2 in float32).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 131,072, 1 &le; <code>D</code> &le; 4,096 and <code>B</code> &times; <code>D</code> &le; 33,554,432</li>
+  <li><code>obs</code> and <code>mean</code> are finite with absolute values &le; 10<sup>5</sup>; <code>var</code> &ge; 0; 0 &le; <code>count</code> &le; 10<sup>7</sup></li>
+  <li><code>clip</code> &ge; 0 and 0 &lt; <code>eps</code> &le; 1</li>
+  <li>All tensors are float32; <code>count</code> has shape <code>[1]</code></li>
+  <li>Performance is measured with <code>B</code> = 65,536, <code>D</code> = 512, <code>count</code> = 1,000,000, <code>clip</code> = 10, <code>eps</code> = 10<sup>-8</sup></li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="http://i.stanford.edu/pub/cstr/reports/cs/tr/79/773/CS-TR-79-773.pdf">Updating Formulae and a Pairwise Algorithm for Computing Sample Variances, Chan, Golub and LeVeque (1979)</a></li>
+  <li><a href="https://doi.org/10.1080/00401706.1962.10490022">Note on a Method for Calculating Corrected Sums of Squares and Products, Welford (1962)</a></li>
+  <li><a href="https://arxiv.org/abs/2006.05990">What Matters In On-Policy Reinforcement Learning? A Large-Scale Empirical Study, Andrychowicz et al. (2020)</a></li>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/">The 37 Implementation Details of Proximal Policy Optimization, Huang et al. (2022)</a></li>
+  <li><a href="https://github.com/DLR-RM/stable-baselines3/blob/master/stable_baselines3/common/running_mean_std.py">Stable-Baselines3 <code>RunningMeanStd</code></a> and <a href="https://github.com/DLR-RM/stable-baselines3/blob/master/stable_baselines3/common/vec_env/vec_normalize.py"><code>VecNormalize</code></a></li>
+</ul>

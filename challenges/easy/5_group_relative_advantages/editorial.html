@@ -1,0 +1,193 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: one deviation, two outputs</summary>
+  <p>
+    The leave-one-out mean is \(\frac{G\mu - r_j}{G - 1}\), so
+    \(r_j - \frac{G\mu - r_j}{G - 1} = \frac{G}{G - 1}\,(r_j - \mu)\). Both outputs are the same
+    deviation \(r_j - \mu\) times a different scale: \(1 / (\sigma + \epsilon)\) for GRPO and
+    \(G / (G - 1)\) for RLOO.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    Each reward is read once and produces two outputs: 12 bytes of memory traffic for about ten
+    floating-point operations. Nothing here is compute-bound. How many times does your
+    implementation read and write a <code>[P, G]</code> tensor?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: rows are tiny</summary>
+  <p>
+    With <code>G</code> = 16 a group is 64 bytes, an eighth of what a warp reads in one
+    instruction with 16-byte loads. Give each group a few lanes instead of a whole warp or a whole
+    block, and let the lanes of a group combine their partial sums with warp shuffles.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: the second pass is free</summary>
+  <p>
+    Once a group sits in registers, computing the mean first and then \(\sum (r_j - \mu)^2\)
+    costs no extra memory traffic. Do not use \(E[r^2] - E[r]^2\) to save a reduction: it cancels
+    catastrophically when the rewards share a large offset.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference converts the rewards to float64 and evaluates the definition one operation at a
+  time. That is about a dozen kernels, most of which read and write a 128 MB float64 copy of the
+  batch: roughly 2.4 GB of memory traffic for the performance test. Its float64 divisions also run
+  at 1/64 of the float32 rate on a GeForce GPU.
+</p>
+<p>
+  The work itself is one pass: 16,777,216 rewards, each read once (4 bytes) and written twice
+  (8 bytes), or 201 MB. At the RTX 4090's ~1,000 GB/s that is a <strong>0.20 ms</strong> floor.
+  In practice even a plain device-to-device copy reaches only about 860 GB/s on this card, which
+  puts a realistic target near 0.23 ms. The arithmetic (about 170 MFLOP) is negligible.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fewer passes in PyTorch</h3>
+<p>
+  <code>solution.pytorch.py</code> gets both statistics from a single read with
+  <code>torch.var_mean</code>, which uses Welford's update (stable, and exact for a constant
+  group). It then writes each output with one elementwise kernel: <code>torch.addcdiv</code>
+  computes \(r / (\sigma + \epsilon) - \mu / (\sigma + \epsilon)\) for GRPO, and
+  <code>torch.add(..., alpha=G / (G - 1))</code> computes RLOO through the identity of Hint 1. That
+  is three reads and two writes instead of about a dozen float64 passes, about 10&times; faster
+  than the reference. What remains slow is PyTorch's generic row reduction, which is not tuned for
+  16-element rows: <code>var_mean</code> alone takes about 0.19 ms to read 67 MB. A
+  <code>torch.compile</code>d version of the definition fuses everything into one generated
+  kernel (0.35&ndash;0.4 ms in our measurements), but it recompiles for every new
+  <code>(P, G)</code>, and that cost lands on every submission.
+</p>
+
+<h3>2. One kernel, teams of lanes (CUDA)</h3>
+<p>
+  <code>solution.cu</code> does everything in one kernel that reads each reward once and writes
+  each output once. Each group gets a <em>team</em> of consecutive lanes, the next power of two of
+  its vector count but at most 32, so a warp handles 32 / team groups at once. For
+  <code>G</code> = 16 a team is 4 lanes holding one <code>float4</code> each, and a warp covers
+  8 groups, 512 contiguous bytes, per load. Each lane first adds up its own values, then the team
+  combines its partial sums. Teams are aligned, so a butterfly of <code>__shfl_xor_sync</code> with
+  offsets below the team size never crosses into a neighbor's group, and after its
+  \(\log_2(\text{team})\) steps (two for a 4-lane team) every lane of the team holds the group's
+  sum. Both passes then run on registers: the mean, then the squared deviations from it, with the
+  empty slots of a group that does not fill its lanes masked out of the second sum (see
+  Pitfalls). At 0.23 ms the kernel reaches the realistic target set by a plain copy.
+</p>
+<p>
+  Lanes past the last group do not return early: their team-mates' shuffles need them, so they
+  contribute zeros. Loads are <code>float4</code> when every row starts on a 16-byte boundary
+  (<code>G</code> a multiple of 4), <code>float2</code> or scalar otherwise. For long groups each
+  lane keeps several vectors in registers (at <code>G</code> = 1,024, 32 lanes hold 8
+  <code>float4</code>s each), still reading the group in coalesced spans. Streaming stores
+  (<code>__stcs</code>) keep the outputs, which this kernel never reads back, from evicting other
+  data from L2, which is worth a few percent.
+</p>
+
+<h3>3. Let the compiler fuse it (JAX)</h3>
+<p>
+  <code>solution.jax.py</code> writes the definition with the two-pass variance and lets XLA fuse
+  the reductions and the elementwise math under <code>jit</code>. One line is not the
+  definition: it first subtracts each group's first reward. That leaves the deviations unchanged,
+  but it makes a constant group exactly zero, which matters because under <code>jit</code>
+  <code>jnp.mean</code> (and even <code>jnp.sum(...) / G</code>) multiplies by a rounded
+  \(1/G\) (see Pitfalls). It is the shortest solution and much faster than the reference, but
+  XLA's reduction fusions do not reach the hand-written CUDA kernel.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test as measured by <code>scripts/validate.py</code> on an
+RTX 4090, over two runs (the GPU is shared with other work, so ranges are shown where the runs
+differed):</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, one operation at a time)</td><td>5.7&ndash;6.5 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: <code>var_mean</code>, then one kernel per output</td><td>0.48&ndash;0.74 ms</td><td>9&ndash;12&times;</td></tr>
+    <tr><td>JAX: the definition on shifted rewards, fused by XLA</td><td>0.50 ms</td><td>12&times;</td></tr>
+    <tr><td>CUDA: 4-lane teams with <code>float4</code> loads and shuffles</td><td>0.23 ms</td><td>25&ndash;28&times;</td></tr>
+    <tr><td>Bandwidth floor (201 MB at ~1,000 GB/s)</td><td>0.20 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Bessel's correction.</strong> \(\sigma\) divides by \(G - 1\). With the population
+    std, every advantage is \(\sqrt{G/(G - 1)}\) times too large; at <code>G</code> = 2 the GRPO
+    advantages become \(\pm 1\) instead of \(\pm 1/\sqrt{2}\).
+  </li>
+  <li>
+    <strong>Where \(\epsilon\) goes.</strong> It is added to \(\sigma\), as in TRL. A
+    LayerNorm-style \(\sqrt{\mathrm{var} + \epsilon}\) changes every group whose variance is not
+    much larger than \(\epsilon\), and forgetting \(\epsilon\) turns constant groups into
+    \(0 / 0\).
+  </li>
+  <li>
+    <strong>The RLOO baseline leaves the completion out.</strong> Subtracting the plain group mean
+    gives only \(\frac{G - 1}{G}\) of the right answer, and the leave-one-out sum is divided by
+    \(G - 1\), not \(G\). In C, <code>G / (G - 1)</code> is an integer division and equals 1 for
+    every <code>G</code> &gt; 2.
+  </li>
+  <li>
+    <strong>Groups are rows.</strong> Each prompt's completions are contiguous here, as in TRL's
+    GRPO trainer (<code>view(-1, G)</code>). Some RLOO implementations store the completions
+    completion-major instead (<code>[G, P]</code>), and mixing the two layouts silently compares
+    completions of different prompts. Normalizing by the std of the whole batch (as PPO does with
+    its advantages) is a different estimator, not an optimization.
+  </li>
+  <li>
+    <strong>One-pass variance.</strong> Reward-model scores often share a large offset. With
+    \(|\mu| = 100\sigma\), \(E[r^2]\) is \(10^4\) times the variance, and float32 cancellation
+    destroys four of its seven digits. A solution that computes the variance as
+    \(E[r^2] - E[r]^2\) misses the tolerance by a factor of 6 or more; the large-offset test is
+    there to catch it. Two passes over registers (or Welford's update) cost nothing extra here.
+  </li>
+  <li>
+    <strong>Constant groups must give exactly 0.</strong> When \(\sigma = 0\), the deviations are
+    divided by \(\epsilon\) alone, so a deviation that should be 0 but is off by one rounding error
+    of 1 (\(6 \times 10^{-8}\)) becomes 0.06 at \(\epsilon = 10^{-6}\). It gets worse when the
+    mean itself is off: every deviation then carries the same tiny error, a two-pass \(\sigma\)
+    computed from them equals that error too, and the whole group gets advantages near
+    \(\pm 1\) instead of 0. Ways to get there:
+    <ul>
+      <li>
+        The sum is not exact. For a constant such as 0.1, whose float32 value uses all 24
+        significant bits, \(G c\) rounds and no float32 sum recovers \(c\). The constraints exclude
+        such groups. Welford's update (<code>torch.var_mean</code>) or shifting each group by its
+        first reward (<code>solution.jax.py</code>) gives exactly 0 for any constant.
+      </li>
+      <li>
+        The division is not correctly rounded. <code>torch.mean</code> on CUDA and
+        <code>jnp.mean</code> multiply the sum by a rounded \(1/G\). We measured that the mean of
+        <code>G</code> ones then comes out as 0.99999994 for 137 of the sizes from 2 to 1,024, the
+        smallest being 41, and that for constants with more significant bits it fails from
+        <code>G</code> = 7. TRL's formula (<code>torch.mean</code>, then <code>torch.std</code>)
+        inherits this. In CUDA, <code>/</code> is correctly rounded as the runner compiles it
+        (without fast math), but the approximate <code>__fdividef</code> intrinsic is not.
+      </li>
+      <li>
+        The compiler fuses the subtraction into an FMA, which keeps an unrounded product:
+        <code>r - sum * (1.0f / G)</code> and <code>r * inv - mean * inv</code> both do. The tests
+        catch both (0.04 and 0.007 on constant groups).
+      </li>
+    </ul>
+    The tests' constant groups are 0/1 rewards, zeros, and short constants at <code>G</code> = 16,
+    for which a rounded \(1/G\) happens to be harmless, so the canonical TRL formula passes. A
+    production run with an unlucky <code>G</code> and a tiny \(\epsilon\) is not so lucky.
+  </li>
+  <li>
+    <strong>Padding.</strong> When <code>G</code> is not a power of two, a group does not fill its
+    lanes exactly (at <code>G</code> = 7, a team of 8 lanes holds 7 rewards). The empty slots load
+    0 and add nothing to the sum, but they add \(\mu^2\) to the sum of squared deviations unless
+    they are masked again in the second pass.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> A <code>float4</code> load needs a 16-byte aligned
+    address, which every row start has only when <code>G</code> is a multiple of 4. A lane that
+    returns early leaves its team's full-mask shuffles undefined.
+  </li>
+</ul>

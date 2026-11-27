@@ -1,0 +1,110 @@
+<p>
+  Compute the quantile Huber loss of distributional Q-learning over a minibatch. QR-DQN and IQN do
+  not predict a single Q-value: they predict <code>N</code> quantiles \(\theta_i\) of the return
+  distribution at fractions \(\tau_i\), and each learner step regresses them toward <code>M</code>
+  samples of the Bellman target distribution, \(r + \gamma\,\theta'_j\). The loss compares every
+  predicted quantile with every target sample, \(N \times M\) pairs per transition, and its
+  asymmetric weights are what make \(\theta_i\) converge to the \(\tau_i\)-quantile rather than to the
+  mean. That pairwise comparison is the hot path of the learner's loss computation.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(pred, taus, target, loss, kappa, B, N, M)</code> with the signature unchanged</li>
+  <li>Write the scalar loss into <code>loss</code>, of shape <code>[1]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  Row <code>b</code> of <code>pred</code> (shape <code>[B, N]</code>) holds the predicted quantiles
+  \(\theta_{b,i}\) of one transition, the same row of <code>taus</code> (<code>[B, N]</code>) their
+  fractions \(\tau_{b,i}\), and row <code>b</code> of <code>target</code> (<code>[B, M]</code>) the
+  target samples \(T_{b,j}\), already computed as \(r + \gamma\,\theta'_j\) (just \(r\) when the
+  transition ended the episode). For every pair of a
+  predicted quantile <code>i</code> and a target sample <code>j</code> of the same row, the error is
+  <em>target minus prediction</em>:
+</p>
+
+\[
+u_{b,i,j} = T_{b,j} - \theta_{b,i}
+\]
+
+<p>The Huber function with threshold \(\kappa \gt 0\) and the quantile Huber loss are</p>
+
+\[
+L_\kappa(u) = \begin{cases} \tfrac{1}{2} u^2 & \text{if } |u| \le \kappa \\ \kappa \left(|u| - \tfrac{1}{2}\kappa\right) & \text{otherwise} \end{cases}
+\qquad
+\rho^\kappa_\tau(u) = \bigl|\tau - \mathbf{1}\{u \lt 0\}\bigr| \, \frac{L_\kappa(u)}{\kappa}
+\]
+
+<p>and the loss sums over the predicted quantiles, averages over the target samples, then averages over the batch:</p>
+
+\[
+\text{loss} = \frac{1}{B} \sum_{b=0}^{B-1} \sum_{i=0}^{N-1} \frac{1}{M} \sum_{j=0}^{M-1} \rho^\kappa_{\tau_{b,i}}\!\left(u_{b,i,j}\right)
+\]
+
+<ul>
+  <li>
+    The weight is \(\tau_{b,i}\) when the target sample is at or above the prediction (\(u \ge 0\)) and
+    \(1 - \tau_{b,i}\) when it is below (\(u \lt 0\)). It always uses the fraction of the
+    <em>predicted</em> quantile <code>i</code>, never anything indexed by <code>j</code>. At
+    \(u = 0\) the Huber term is 0, so the choice there does not matter.
+  </li>
+  <li>
+    The two Huber branches agree at \(|u| = \kappa\) (both give \(\kappa^2 / 2\)). Dividing by
+    \(\kappa\) is the IQN convention; the QR-DQN paper leaves it out, which only matters when
+    \(\kappa \ne 1\).
+  </li>
+  <li>
+    Codebases normalize differently: some average over both <code>i</code> and <code>j</code>
+    (which divides this loss by <code>N</code>), some sum over the batch. Here it is exactly the
+    formula above: a <strong>sum</strong> over <code>i</code>, a <strong>mean</strong> over
+    <code>j</code> and a <strong>mean</strong> over <code>b</code>, as in the papers.
+  </li>
+  <li>
+    QR-DQN uses the fixed fractions \(\tau_i = (2i + 1) / (2N)\) in every row; IQN samples them
+    per transition. Either way they are given in <code>taus</code>.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>N</code> = 2, <code>M</code> = 4 and <code>kappa</code> = 1:
+</p>
+
+\[
+\text{pred} = \begin{bmatrix} 0 & 1 \\ -1 & 2 \end{bmatrix}, \quad
+\text{taus} = \begin{bmatrix} 0.25 & 0.75 \\ 0.5 & 0.125 \end{bmatrix}, \quad
+\text{target} = \begin{bmatrix} -1 & 0 & 0.5 & 3 \\ 1 & 1 & -2 & 0.5 \end{bmatrix}
+\]
+
+<pre>
+loss = [1.21875]
+</pre>
+
+<p>
+  For row 0 and quantile <code>i</code> = 0 (\(\theta = 0\), \(\tau = 0.25\)), the errors are
+  \(u = [-1, 0, 0.5, 3]\) and the Huber terms \([0.5, 0, 0.125, 2.5]\). Only the first target lies
+  below the prediction, so the weights are \([0.75, 0.25, 0.25, 0.25]\) and the mean over the
+  targets is \((0.375 + 0 + 0.03125 + 0.625) / 4 = 0.2578125\). Quantile 1 of row 0 gives
+  0.4140625, and the two quantiles of row 1 give 0.5625 and 1.203125. Summing over the quantiles
+  gives the row losses 0.671875 and 1.765625, and their mean is 1.21875. With
+  <code>kappa</code> = 2 the same inputs give 0.8427734375.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 4,096, 1 &le; <code>N</code> &le; 256 and 1 &le; <code>M</code> &le; 256</li>
+  <li>0 &le; <code>taus</code> &le; 1 and 0.01 &le; <code>kappa</code> &le; 100</li>
+  <li><code>pred</code>, <code>taus</code> and <code>target</code> are float32; <code>pred</code> and <code>target</code> are finite, with magnitudes up to 1,000</li>
+  <li>Performance is measured with <code>B</code> = 2,048, <code>N</code> = 200, <code>M</code> = 200, <code>kappa</code> = 1 and QR-DQN's fixed fractions</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1710.10044">Distributional Reinforcement Learning with Quantile Regression, Dabney et al. (2017)</a> (QR-DQN)</li>
+  <li><a href="https://arxiv.org/abs/1806.06923">Implicit Quantile Networks for Distributional Reinforcement Learning, Dabney et al. (2018)</a> (IQN)</li>
+  <li><a href="https://github.com/google/dopamine">Dopamine</a>: the quantile (QR-DQN) and implicit-quantile (IQN) agents, which sum over the predicted quantiles and average over the target samples</li>
+  <li><a href="https://github.com/Stable-Baselines-Team/stable-baselines3-contrib">Stable-Baselines3-Contrib</a>: <code>quantile_huber_loss</code> in <code>sb3_contrib/common/utils.py</code>, whose <code>sum_over_quantiles</code> flag switches between the two normalizations</li>
+</ul>

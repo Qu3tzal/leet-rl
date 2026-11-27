@@ -47,7 +47,7 @@
   7&times; faster than the reference. It is still bounded by launch overhead, about 5 &micro;s per step.
 </p>
 
-<h3>2. One kernel: one thread per environment (Triton, CUDA)</h3>
+<h3>2. One kernel: one thread per environment (CUDA)</h3>
 <p>
   Move the time loop inside the kernel. Each thread owns one environment and keeps the running
   advantage and the next value in registers, so intermediate results never touch memory. The time-major
@@ -58,11 +58,11 @@
   The catch is parallelism: 16,384 environments is only 16,384 threads, a small fraction of what
   the GPU can keep resident, so there are too few warps to hide memory latency by switching
   between them. The fix is <em>instruction-level</em> parallelism. The loads of step \(t\) do not
-  depend on the carried advantage, so several steps' loads can be in flight at once: unroll the
-  loop in CUDA (with <code>__restrict__</code> so the compiler knows stores cannot alias loads), or
-  pipeline it with <code>tl.range(..., num_stages=4)</code> in Triton. Giving each Triton thread
-  several environments (128 per single-warp program) adds still more independent loads. Both
-  kernels land within 30% of the bandwidth floor.
+  depend on the carried advantage, so several steps' loads can be in flight at once. The CUDA
+  kernel unrolls the time loop with <code>#pragma unroll 8</code> and marks every pointer
+  <code>__restrict__</code>, so the compiler knows the stores cannot alias the loads and is free to
+  issue the loads of several steps before their arithmetic. It runs in 0.32 ms, against a 0.27 ms
+  bandwidth floor.
 </p>
 
 <h3>3. When environments are few: a parallel scan (JAX)</h3>
@@ -83,7 +83,6 @@
     <tr><td>Reference (float64 loop, ~10 ops per step)</td><td>35.8 ms</td><td>1&times;</td></tr>
     <tr><td>PyTorch: vectorized TD errors + one fused op per step</td><td>5.1 ms</td><td>7&times;</td></tr>
     <tr><td>JAX: associative scan</td><td>0.9&ndash;1.8 ms</td><td>~25&times;</td></tr>
-    <tr><td>Triton: one program per 128 environments, pipelined loads</td><td>0.34 ms</td><td>105&times;</td></tr>
     <tr><td>CUDA: one thread per environment, unrolled</td><td>0.32 ms</td><td>112&times;</td></tr>
     <tr><td>Bandwidth floor (272 MB at ~1,000 GB/s)</td><td>0.27 ms</td><td></td></tr>
   </tbody>

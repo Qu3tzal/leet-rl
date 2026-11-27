@@ -1,0 +1,179 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what is parallel, and what is not?</summary>
+  <p>
+    The agents are independent, so all <code>N</code> of them can run at once. Time is not: any
+    update may read an entry that the previous one wrote, so each agent's <code>T</code> updates
+    form one chain that must run in order. Unlike GAE, the recurrence goes through a max, so there
+    is no associative scan to shorten it.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: how big is one table?</summary>
+  <p>
+    The reference launches about ten small kernels per step, each touching only 4,096 numbers. Yet
+    an agent's whole table is 128 &times; 4 floats, 2 KB. Where could it live for all
+    <code>T</code> steps, so that global memory sees it only twice?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one thread, one agent, one table in shared memory</summary>
+  <p>
+    Let a thread own an agent and walk its transitions, reading <code>A</code> entries and writing
+    one per step, all in shared memory. Lay out the tables of a block's agents interleaved (entry
+    <code>e</code> of agent <code>j</code> at <code>e * AGENTS + j</code>) and the threads of a
+    warp never conflict on a bank, whatever states they visit.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: 4,096 threads is not many</summary>
+  <p>
+    Four thousand agents make barely one warp per SM, and a warp issues its instructions in order:
+    while it waits for its update chain it cannot issue loads, and while it waits on DRAM it cannot
+    update. Could some warps do nothing but load?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference loops over the 1,024 steps in Python and issues about ten tensor operations per
+  step in float64: two advanced-indexing gathers, a max, a few elementwise operations and an
+  indexed scatter. Each one processes 4,096 numbers, which takes the GPU a microsecond or two,
+  but costs several microseconds of CPU dispatch. Over 10,000 launches, the GPU is idle most of
+  the time.
+</p>
+<p>
+  The data is modest. Every transition is read once: \(4 + 4 + 4 + 4 + 1 = 17\) bytes for
+  \(T \times N = 4{,}194{,}304\) of them, 71.3 MB. The tables (8.4 MB) need to be read once and
+  written once. That makes 88 MB, a <strong>0.088 ms</strong> floor at the RTX 4090's
+  ~1,000 GB/s. The arithmetic (a max over 4 values and two multiply-adds per update) is
+  negligible. There is also a latency floor: each agent's 1,024 updates are dependent, and one
+  update costs about 60 cycles if the table is on-chip (a shared-memory load, the max, two FMAs,
+  a store), about 25 &micro;s at 2.5 GHz. That is below the bandwidth floor, so a good kernel is
+  memory-bound, provided that the update chain never waits for DRAM.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fewer, cheaper kernels per step (PyTorch)</h3>
+<p>
+  Everything that does not depend on the table can be computed for the whole rollout up front:
+  the flat index of every entry read or written at every step, and the discount with the done
+  mask folded in. One <code>take</code> per step then gathers the <code>A</code> entries of row
+  \(s'\) and the entry \((s, a)\) together, followed by <code>amax</code>, <code>addcmul</code> for
+  the target, <code>lerp</code> for the update (\(Q + \alpha(y - Q)\) is a linear interpolation)
+  and <code>index_copy_</code>. That is five kernels per step in float32, about twice as fast as
+  the reference. It is still bounded by CPU dispatch, about 4 &micro;s per operation.
+  <code>torch.compile</code> does not help much here. A compiled step function still pays its
+  call overhead on every step, and compiling the whole loop unrolls 1,024 steps.
+</p>
+
+<h3>2. Put the loop on the device (JAX)</h3>
+<p>
+  The textbook update for one agent and one transition, <code>vmap</code>ped over agents and
+  <code>lax.scan</code>ned over time, is the natural JAX formulation. XLA compiles the scan into a
+  loop that runs on the device and updates the carried tables in place, so no Python runs per
+  step. Each iteration still launches a few fused kernels, but unrolling 4 steps per iteration
+  brings it to 7&ndash;9&times; the reference.
+</p>
+
+<h3>3. Tables in shared memory, one thread per agent (CUDA, first try)</h3>
+<p>
+  The real fix is to stop round-tripping through global memory. An agent's table is only 2 KB, so
+  it can stay on-chip for all 1,024 steps: read once at the start, written back once at the end,
+  with only the transitions streamed in between. Registers are not the place for it, because they
+  cannot be indexed by a runtime value: reading row \(s'\) would become "mask every other entry
+  with \(-\infty\) and reduce", and writing entry \((s, a)\) a select over the whole table,
+  \(O(S \cdot A)\) work per update instead of \(O(A)\). Shared memory is on-chip and does allow
+  random access. A one-warp block of 32 agents loads their tables into shared memory (64 KB),
+  each thread runs one agent's chain with \(O(A)\) work per update, and the block writes the
+  tables back at the end. The layout matters. With the tables interleaved (entry
+  <code>e</code> of agent <code>j</code> at <code>table[e * 32 + j]</code>), lane <code>j</code>
+  always uses bank <code>j</code>, whatever entry it touches, so the warp never has a bank
+  conflict. Storing each agent's table contiguously would instead put lanes in banks that depend
+  on the states they visit, and the conflicts would vary from step to step.
+</p>
+<p>
+  This version takes about 0.36 ms, over 100&times; faster than the reference but four times the floor. Each step costs ~300 ns, and
+  measuring the parts separately shows why: streaming the transitions alone costs ~160 ns per step
+  at this occupancy, and the update chain alone ~100 ns, and the two add up. With only 4,096
+  agents there are 128 compute warps for 128 SMs, and a warp that stalls on its chain cannot issue
+  its next loads. Unrolling the loop, and even an explicit 16-step prefetch into registers, left
+  it unchanged in our measurements.
+</p>
+
+<h3>4. Warp specialization (CUDA)</h3>
+<p>
+  <code>solution.cu</code> splits the roles. In each 128-thread block, warp 0 runs the updates of
+  the block's 16 agents, while warps 1&ndash;3 do nothing but copy the next 16 steps of
+  transitions into a shared-memory double buffer. These copies are coalesced: the transitions are
+  time-major, so the block's agents are contiguous at every step. One <code>__syncthreads</code>
+  per chunk swaps the buffers. The update chain now reads its transitions from shared memory, and
+  the loader warps keep enough loads in flight to stream at close to full bandwidth. With 16
+  agents per block, the 4,096 agents make 256 blocks, two per SM, so each SM interleaves two update
+  chains and has six loader warps. The kernel runs in about 0.14 ms, about 300&times; faster than
+  the reference and 1.6&times; the bandwidth floor. Part of the remaining gap is structural:
+  copying the tables in, running the updates and copying the tables out happen one after another,
+  not overlapped.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090. The GPU is shared with other
+  processes, so these are typical values from several runs (JAX alternates between the two ends
+  of its range); single runs under heavy outside load were slower.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 loop, ~10 ops per step)</td><td>41.2 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: precomputed indices, 5 kernels per step</td><td>21.6 ms</td><td>1.9&times;</td></tr>
+    <tr><td>JAX: <code>vmap</code> over agents, <code>scan</code> over time</td><td>4.8&ndash;6.0 ms</td><td>7&ndash;9&times;</td></tr>
+    <tr><td>CUDA, first try: tables in shared memory, one thread per agent (step 3, not shipped)</td><td>0.36 ms</td><td>114&times;</td></tr>
+    <tr><td>CUDA: shared-memory tables plus loader warps</td><td>0.138 ms</td><td>299&times;</td></tr>
+    <tr><td>Bandwidth floor (88 MB at ~1,000 GB/s)</td><td>0.088 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Updates are not parallel in time.</strong> Computing every target from the initial
+    table and then applying the updates, or scattering them all at once, is wrong as soon as an
+    agent revisits an entry or bootstraps from a row it updated earlier. The same goes for a kernel
+    that prefetches table rows along with the transitions: transitions can be read ahead, table
+    entries cannot. The self-loop and repeated-(s, a) tests catch both.
+  </li>
+  <li>
+    <strong>The done mask hits the bootstrap only.</strong> A terminal transition's target is
+    \(r\), not 0, and its <code>next_states</code> entry must be ignored even though it is a valid
+    index. Time-limit truncations are not terminal; here they arrive with <code>dones</code> = 0.
+  </li>
+  <li>
+    <strong>Bootstrap from <code>next_states[t]</code>, not <code>states[t + 1]</code>.</strong>
+    The rows of a rollout do not chain across resets, and replayed transitions do not chain at all.
+  </li>
+  <li>
+    <strong>Start the max from the first entry (or \(-\infty\)), not 0.</strong> Tables full of
+    negative values are common, for example with a cost per step. For the same reason, padded
+    columns of a power-of-two layout (A = 3 stored as 4) must hold \(-\infty\) or be masked.
+  </li>
+  <li>
+    <strong>Do not cache row maxima naively.</strong> Updating a cached \(\max_a Q[s, a]\) with
+    <code>max(cached, new)</code> is wrong whenever the best entry decreases, which happens
+    constantly early in learning.
+  </li>
+  <li>
+    <strong>In float32, write the update as \(Q + \alpha (y - Q)\) (or a <code>lerp</code>), not
+    \((1 - \alpha) Q + \alpha y\).</strong> The two are equal in exact arithmetic, but the second
+    rounds \(1 - \alpha\) (by \(2 \times 10^{-8}\) for \(\alpha = 0.1\)), so the two weights no
+    longer sum to 1. That shifts the fixed point every entry converges to, and \(\gamma\) amplifies
+    the shift over the effective horizon. Over the 4,096-step test at \(\gamma = 0.99\) the error
+    approaches \(10^{-5}\) relative, about ten times what the difference form accumulates. The tolerance
+    (\(10^{-4}\)) accepts both.
+  </li>
+  <li>
+    <strong>Performance: a per-thread table in a local array</strong> (<code>float q[512]</code>)
+    does not fit in registers and is dynamically indexed, so it lives in local memory, which is
+    off-chip and cached. Shared memory with the interleaved layout is the on-chip home for it.
+  </li>
+</ul>

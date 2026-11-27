@@ -1,0 +1,115 @@
+<p>
+  Run synchronous value iteration on a batch of small tabular MDPs. Value iteration is the
+  dynamic-programming algorithm for planning when the model is known: it repeatedly applies the
+  <em>Bellman optimality backup</em> to a value table until it converges to the optimal values
+  \(V^*\). The same backup, estimated from sampled transitions instead of computed from the model,
+  is the target that Q-learning and DQN regress onto. Batches of small MDPs appear whenever many
+  known models must be solved at once: computing the exact optimal values of thousands of
+  procedurally generated gridworlds (as ground truth for a learned value function, or to measure
+  how far an agent is from optimal), or running a fixed number of backups as a layer of a network,
+  as Value Iteration Networks do.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(P, R, V, gamma, K, M, S, A)</code> with the signature unchanged</li>
+  <li>Write the values after exactly <code>K</code> backups into <code>V</code>, of shape <code>[M, S]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The batch holds <code>M</code> independent MDPs with <code>S</code> states and <code>A</code>
+  actions each, stored contiguously in row-major order:
+</p>
+<ul>
+  <li>
+    <code>P[m, s, a, s']</code> (shape <code>[M, S, A, S]</code>) is the probability that action
+    <code>a</code> in state <code>s</code> of MDP <code>m</code> leads to state <code>s'</code>. The
+    layout is state-major, like the <code>P[s][a]</code> tables of Gym's toy-text environments: the
+    <code>A</code> rows of a state are consecutive. Every row <code>P[m, s, a, :]</code> is
+    non-negative and sums to 1 up to float32 rounding. Use the probabilities as given; do not
+    renormalize them.
+  </li>
+  <li>
+    <code>R[m, s, a]</code> (shape <code>[M, S, A]</code>) is the expected immediate reward of taking
+    action <code>a</code> in state <code>s</code>.
+  </li>
+</ul>
+<p>
+  Starting from \(V_0 = 0\), apply <code>K</code> backups to every MDP, and return \(V_K\):
+</p>
+
+\[
+Q_k(s, a) = R(s, a) + \gamma \sum_{s'} P(s, a, s') \, V_k(s'), \qquad
+V_{k+1}(s) = \max_{a} Q_k(s, a)
+\]
+
+<ul>
+  <li>
+    <strong>Synchronous updates.</strong> Every \(V_{k+1}(s)\) is computed from \(V_k\) only. An
+    in-place sweep that overwrites \(V(s)\) while later states of the same sweep still read the
+    table (the Gauss-Seidel variant, as in the pseudocode of Sutton &amp; Barto) converges to the
+    same \(V^*\) but gives a different \(V_K\), and is wrong here.
+  </li>
+  <li>
+    <strong>Exactly <code>K</code> backups.</strong> <code>K</code> = 0 returns zeros and
+    <code>K</code> = 1 returns \(\max_a R(s, a)\). Do not stop early when the values stop changing.
+    \(V_K(s)\) is the best expected discounted return over a horizon of <code>K</code> steps, and
+    for \(\gamma \lt 1\) it approaches \(V^*\) as \(\|V_K - V^*\|_\infty \le \gamma^K \|V^*\|_\infty\).
+  </li>
+  <li>
+    <strong>Terminal states</strong> have no separate flag. A terminal state is absorbing with zero
+    reward (\(P(s, a, s) = 1\) and \(R(s, a) = 0\) for every action), so its value stays 0.
+  </li>
+  <li>
+    The discount applies to the future only: \(R + \gamma P V\), not \(\gamma (R + P V)\).
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>M</code> = 2, <code>S</code> = 3, <code>A</code> = 2, <code>gamma</code> = 0.5 and
+  <code>K</code> = 3. Each \(P_m\) below is <code>P[m]</code> viewed as an
+  <code>[S * A, S]</code> matrix: its rows are \((s, a)\) = (0, 0), (0, 1), (1, 0), (1, 1), (2, 0),
+  (2, 1), its columns are \(s'\). Each \(R_m\) has one row per state and one column per action.
+</p>
+
+\[
+P_0 = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \\ 1 & 0 & 0 \\ 0 & 0.5 & 0.5 \\ 0 & 0 & 1 \\ 0 & 0 & 1 \end{bmatrix}, \quad
+R_0 = \begin{bmatrix} 0.125 & 0 \\ 0 & 0 \\ 1 & 1 \end{bmatrix}, \qquad
+P_1 = \begin{bmatrix} 0 & 1 & 0 \\ 0.5 & 0 & 0.5 \\ 0 & 0 & 1 \\ 1 & 0 & 0 \\ 0 & 0 & 1 \\ 0 & 0 & 1 \end{bmatrix}, \quad
+R_1 = \begin{bmatrix} -1 & -2 \\ -1 & -0.5 \\ 0 & 0 \end{bmatrix}
+\]
+
+<pre>
+V = [[ 0.21875, 0.4375, 1.75],
+     [-1.5,    -1.0,    0.0 ]]
+</pre>
+
+<p>
+  MDP 0 is a corridor: action 1 moves right (from cell 1 it slips and stays put half the time),
+  action 0 returns to cell 0 (in cell 0 it stays there and pays 0.125), and cell 2 is an absorbing
+  goal that pays 1 per step. Its values go from \(V_1 = [0.125, 0, 1]\) to \(V_2 = [0.1875, 0.25, 1.5]\), then
+  \(V_3(1) = \max(0 + 0.5 \cdot 0.1875,\ 0 + 0.5 \, (0.5 \cdot 0.25 + 0.5 \cdot 1.5)) = 0.4375\).
+  MDP 1 has costs and a terminal state 2. In state 1, the cheap action 1 wins the first backup
+  (\(V_1(1) = -0.5\)), but it leads back to state 0, which keeps costing; from \(V_2\) on, going
+  straight to the terminal state for \(-1\) is at least as good.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>M</code> &le; 4,096, 1 &le; <code>S</code> &le; 64 and 1 &le; <code>A</code> &le; 4 (so one MDP's <code>P</code> is at most 64 KB)</li>
+  <li>0 &le; <code>K</code> &le; 1,000</li>
+  <li>0 &le; <code>gamma</code> &le; 1, and <code>gamma</code> &le; 0.99 unless <code>K</code> &le; 100</li>
+  <li>\(-2 \le R(s, a) \le 2\); <code>P</code>, <code>R</code> and <code>V</code> are float32</li>
+  <li>Performance is measured with <code>M</code> = 2,048, <code>S</code> = 64, <code>A</code> = 4, <code>K</code> = 100, <code>gamma</code> = 0.99</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton &amp; Barto (2nd edition, 2018)</a>, Chapter 4 (dynamic programming, value iteration)</li>
+  <li>Markov Decision Processes: Discrete Stochastic Dynamic Programming, Puterman (1994), Chapter 6 (value iteration and its convergence)</li>
+  <li><a href="https://arxiv.org/abs/1602.02867">Value Iteration Networks, Tamar et al. (2016)</a></li>
+  <li><a href="https://github.com/sawcordwell/pymdptoolbox">pymdptoolbox</a> (<code>mdp.ValueIteration</code>): a reference implementation, with action-major transitions <code>P[a, s, s']</code></li>
+</ul>

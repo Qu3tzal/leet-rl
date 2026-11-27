@@ -1,0 +1,197 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: count the trips to memory</summary>
+  <p>
+    Every line of the reference is a separate kernel that reads one or two full \(B \times L\)
+    tensors and writes another one, in float64. How many bytes does that add up to, compared with
+    reading each input exactly once?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: what does each sequence really contribute?</summary>
+  <p>
+    Every token is independent of the others. Both aggregations only need two numbers per
+    sequence: the sum of its masked token losses \(S_i\) and its number of response tokens \(n_i\).
+    Mode 0 is \(\frac{1}{B}\sum_i S_i / n_i\) and mode 1 is \(\sum_i S_i / \sum_i n_i\).
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one pass, then a tiny second pass</summary>
+  <p>
+    Let each thread block reduce a chunk of one row to its partial \((S, n)\), straight from
+    registers, and write those partials to a small buffer. A single-block kernel then adds up each
+    row's chunks and combines the rows. Nothing of size \(B \times L\) is ever written.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: do not read what you throw away</summary>
+  <p>
+    In a batch padded to its longest response, a large share of the tokens is padding. You have to
+    read the mask anyway; what if you only loaded the three log-probabilities where it is 1?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written as about 20 tensor operations: three float64 casts, then
+  subtraction, exponential, clamp, two products, minimum, another subtraction and exponential, the
+  KL arithmetic, the select and two row reductions. At the performance size each float64
+  intermediate is 134 MB, and each operation reads one or two of them and writes another, so the
+  reference moves about 5.5 GB through memory to produce one number. That is its whole cost: the
+  arithmetic (two exponentials and a dozen flops per token) would take microseconds.
+</p>
+<p>
+  The floor is set by the inputs. Reading three float32 and one uint8 per token is
+  \(13 \times 16.8\text{M} = 218\) MB, or <strong>0.22 ms</strong> at the RTX 4090's ~1,000 GB/s.
+  But a padded token's log-probabilities are never used. In the performance test about half the
+  tokens are padding, so a kernel that reads the whole mask (16.8 MB) and the floats only of the
+  ~8.4M response tokens (101 MB) needs 117 MB: <strong>0.12 ms</strong>. The loss is
+  memory-bound, so the goal is one pass that touches nothing else.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Drop float64 and the temporaries (PyTorch, eager)</h3>
+<p>
+  Rewriting the same math in float32 with in-place operations (<code>exp_</code>,
+  <code>clamp_</code>, <code>masked_fill_</code>) halves the bytes of every intermediate and drops
+  several of them. Float32 is plenty here: the loss is a mean of \(O(1)\) terms, and float32 sums
+  of millions of them are accurate to about \(10^{-7}\). It is still about 18 kernels, each a
+  full pass over memory, and takes 2.5 to 2.9 ms in our measurements: a 2.2 to 2.6&times; gain,
+  not the 30&times; and more that is available.
+</p>
+
+<h3>2. Let the compiler fuse it (<code>solution.pytorch.py</code>, <code>solution.jax.py</code>)</h3>
+<p>
+  The whole loss is elementwise math feeding two row reductions, which is exactly what fusing
+  compilers handle best. <code>torch.compile</code> turns it into one Triton kernel that reads the
+  four inputs once and writes only the row sums and counts, plus a tiny kernel for the final mean.
+  It reads every float, padding included, so it lands near the 0.22 ms floor rather than the
+  0.12 ms one. Two traps: compile with <code>dynamic=False</code> (with symbolic shapes Inductor
+  tunes the reduction for the first, tiny shape it sees, and the large shape then runs about five
+  times slower), and raise the recompile limit, or after eight shapes it silently falls back to
+  eager mode. <code>jax.jit</code> fuses the same code the same way, into a single
+  <code>input_reduce_fusion</code> kernel that takes 0.235 ms, as fast as Inductor's. What makes
+  JAX slower end to end is per-call host overhead. Part of it is avoidable: Python floats passed
+  to a jitted function are copied to the GPU on every call (three transfers plus the tiny kernels
+  that consume them). The clip bounds and <code>beta</code> are fixed for a whole training run, so
+  the solution makes them static (compiled in as constants, one compilation per value), which
+  saved about 0.15 ms per call in an interleaved comparison. The rest is dispatch work on the
+  CPU, which on this shared machine varied from run to run.
+</p>
+
+<h3>3. A hand-written fused kernel that skips padding (<code>solution.cu</code>)</h3>
+<p>
+  One block of 256 threads reduces one chunk of 4,096 tokens of one row: 4,096 blocks at the
+  performance size, so the GPU stays full whatever <code>B</code> is, and short and long responses
+  balance out across many small blocks. Each thread reads the mask before the floats. When
+  <code>L</code> is a multiple of 4 (and the pointers are 16-byte aligned), every row starts on a
+  16-byte boundary, so each thread reads four tokens with one 4-byte load of the mask and, only if
+  needed, one <code>float4</code> load per log-probability array. If those four mask bytes are all
+  zero, the thread skips its 48 bytes of floats. Padding is contiguous at the end of each
+  response, so the threads of a padded region all skip together, and whole cache sectors are never
+  requested from DRAM. Otherwise each token is added only if its own mask byte is set. A general
+  one-token-per-thread kernel handles other lengths and loads a token's floats only when its mask
+  byte is 1.
+</p>
+<p>
+  The token loss is computed in registers, and each thread keeps a running sum and count. The block
+  reduces them with warp shuffles and one shared-memory step to a single \((S, n)\) pair, stored in
+  a static <code>__device__</code> buffer, which avoids an allocation per call (launches on one
+  stream run in order, so reusing it is safe). A single-block finalize kernel then sums each row's
+  chunks and applies the aggregation. The two kernels use no atomics, so the result is bitwise
+  reproducible from run to run.
+</p>
+<p>
+  Skipping padding is what takes this kernel below the compiled ones: at 0.16 ms it is faster than
+  the 0.22 ms floor of any kernel that reads every float, which bounds what
+  <code>torch.compile</code> and <code>jax.jit</code> can reach here.
+</p>
+<p>
+  The remaining gap to the 0.12 ms floor is mostly fixed cost: two launches from the host, a few
+  microseconds each, plus the tail of the grid. Fusing the finalize step into the first kernel (the
+  last block to finish, detected with an atomic counter, reduces the partials) saves one launch,
+  at the cost of a subtle memory-ordering argument; at this size it is not worth it.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, measured on an RTX 4090 shared with other work (typical values over several validation runs; the GPU-bound rows varied by under 5%, the JAX row, dominated by host overhead, much more):</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, ~20 kernels)</td><td>6.4 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: <code>jax.jit</code>, XLA fusion (kernel 0.235 ms, the rest host overhead)</td><td>0.42&ndash;0.58 ms</td><td>11&ndash;15&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused reduction</td><td>0.26 ms</td><td>24&times;</td></tr>
+    <tr><td>CUDA: <code>float4</code> loads, padding never loaded</td><td>0.16 ms</td><td>40&times;</td></tr>
+    <tr><td>Floor, reading every input (218 MB at ~1,000 GB/s)</td><td>0.22 ms</td><td></td></tr>
+    <tr><td>Floor, skipping padded floats (117 MB)</td><td>0.12 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Select, do not multiply.</strong> <code>(token_loss * mask).sum()</code> is the usual way
+    to write a masked mean, and it is wrong when padding holds values whose exponential
+    overflows: \(0 \times \infty = \text{NaN}\). Use <code>where</code> (or skip the token). A
+    functional test fills the padding with garbage of magnitude 1,000.
+  </li>
+  <li>
+    <strong>Ratios from log differences.</strong> \(e^{\ell} / e^{\ell^{\text{old}}}\) is \(0 / 0\)
+    once log-probabilities drop below about \(-87\), where float32 <code>exp</code> underflows.
+    \(e^{\ell - \ell^{\text{old}}}\) is exact for the same tokens.
+  </li>
+  <li>
+    <strong>The KL direction.</strong> k3 is \(e^{x} - x - 1\) with \(x = \ell^{\text{ref}} - \ell\),
+    which estimates \(\mathrm{KL}(\pi_\theta \,\|\, \pi_{\text{ref}})\) on samples from \(\pi_\theta\).
+    It is not symmetric in \(x\): with \(\ell^{\text{ref}} \lt \ell\) on most tokens (a policy that
+    has become more confident than its reference), using \(\ell - \ell^{\text{ref}}\) gives a
+    different, larger penalty. The k1 (\(-x\)) and k2 (\(x^2/2\)) estimators also differ from it.
+  </li>
+  <li>
+    <strong>Clip-higher.</strong> The bounds are \(1 - \epsilon_{\text{low}}\) and
+    \(1 + \epsilon_{\text{high}}\). A symmetric clip or swapped epsilons only change tokens whose
+    ratio falls between \(1 + \epsilon_{\text{low}}\) and \(1 + \epsilon_{\text{high}}\) (or between
+    \(1 - \epsilon_{\text{high}}\) and \(1 - \epsilon_{\text{low}}\)), so tests need ratios there. The
+    surrogate takes the <em>minimum</em> of the two terms for both signs of the advantage: for
+    \(A \lt 0\) that keeps the unclipped term when the ratio is high.
+  </li>
+  <li>
+    <strong>The normalizers.</strong> Mode 0 divides each row by its own response length
+    \(n_i\), not by <code>L</code> (dividing by a constant is Dr. GRPO's variant, a third choice),
+    and mode 1 divides by the total number of response tokens, not by \(B \times L\) or \(B\). The
+    response is not necessarily a prefix of the row, so \(n_i\) must be counted, not read off the
+    first zero. When a row is split across several blocks, add up its chunks' sums and counts
+    before dividing: the mean of the chunks' means is wrong whenever they hold different numbers of
+    response tokens, and a functional test with rows of up to 12,289 tokens catches it.
+  </li>
+  <li>
+    <strong>No extra clamps.</strong> Production code adds safety clamps that this definition does
+    not have. verl's policy loss applies a dual clip to negative advantages (with
+    <code>clip_ratio_c</code> = 3, the policy-gradient part of a token's loss never exceeds
+    \(3|A|\)), and its <code>low_var_kl</code> clamps k3 to \([-10, 10]\). Both only change tokens whose ratio or
+    reference has drifted far, so a functional test pushes \(|\ell - \ell^{\text{old}}|\) and
+    \(|\ell^{\text{ref}} - \ell|\) to the limit of 5, where k3 reaches \(e^5 - 6 \approx 142\).
+  </li>
+  <li>
+    <strong>Counting in float32</strong> is exact up to \(2^{24}\) tokens, which is why the
+    constraints stop there; beyond it, count in integers.
+  </li>
+  <li>
+    <strong>Atomics.</strong> Accumulating partial sums with <code>atomicAdd</code> is simpler
+    than a finalize kernel but makes the loss depend on the order in which blocks finish, so two
+    runs on the same batch differ in the last bits. Training code often wants bitwise
+    reproducibility.
+  </li>
+  <li>
+    <strong>Small values of KL.</strong> For \(|x| \lt 10^{-3}\), \(e^{x} - x - 1\) in float32 loses
+    most of its digits to cancellation (the absolute error stays near \(10^{-7}\)). That is harmless
+    in the loss, but if you log a per-token KL metric, <code>expm1(x) - x</code> is accurate.
+  </li>
+  <li>
+    <strong>Training also needs the gradient.</strong> Per token,
+    \(\partial c / \partial \ell = -r A\) when the unclipped term is the minimum (0 when the clipped
+    one is), plus \(\beta (1 - e^{\ell^{\text{ref}} - \ell})\), times the token's weight
+    \(1 / (B\, n_i)\) or \(1 / \sum_i n_i\). A fused forward and backward pass therefore needs the
+    counts before it can write gradients: count first, or take the lengths from the data loader.
+  </li>
+</ul>

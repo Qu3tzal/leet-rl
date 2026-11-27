@@ -1,0 +1,217 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: the concatenation is only notation</summary>
+  <p>
+    A log-sum-exp does not care about the order of its terms or how they are grouped. The
+    \(3M\) scores of a row can be folded in source by source, chunk by chunk, without ever
+    putting them side by side in memory. What is the smallest state that summarizes "the
+    log-sum-exp of everything seen so far"?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    Every input element is used exactly once, and the output is a single number. For the
+    performance test, the inputs are 336.6 MB. How long does reading them
+    once take at ~1,000 GB/s, and how many times does the reference read and write data of that
+    size?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: an online log-sum-exp</summary>
+  <p>
+    Keep a pair \((m, s)\) with \(m\) the largest score so far and \(s = \sum \exp(x - m)\). A new
+    score \(x\) gives \(m' = \max(m, x)\) and \(s' = s\, e^{m - m'} + e^{x - m'}\), and two pairs
+    merge the same way. No exponential ever exceeds \(e^0 = 1\), so nothing overflows. The merge
+    is associative, so lanes, chunks and sources can combine in any order.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: the mean over the batch</summary>
+  <p>
+    The penalty is \(\frac{\alpha}{B}\sum_b (\tau\, \text{lse}_b - q^{\text{data}}_b)\) with
+    \(\text{lse}_b = \log \sum_k e^{x_{b,k} / \tau}\): one number per row, then a sum. Let each block of rows write one partial sum, and finish with a
+    tiny second kernel.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is written for clarity and in float64. It converts the five inputs to float64,
+  forms the three score blocks, concatenates them into a <code>[B, 3M]</code> array (403 MB in
+  float64), divides that by \(\tau\) into another one, and then <code>torch.logsumexp</code> makes
+  four more passes over it: a max, a subtraction, an exponential and a sum. That is more than
+  20 kernels and roughly 6 GB of memory traffic, which accounts for nearly all of its 7.3 ms.
+  The arithmetic is not the problem: three exponentials per 20 bytes read, about 50 million in
+  all, keep the GPU's special-function units (~5 &times; 10<sup>12</sup> per second) busy for
+  about 10 &micro;s.
+</p>
+<p>
+  The floor is reading each input once: \(5 \times 4\) bytes per <code>(b, j)</code> plus
+  4 bytes per row, or 336.6 MB for <code>B</code> = 262,144 and <code>M</code> = 64. At the RTX
+  4090's ~1,000 GB/s that is <strong>0.34 ms</strong>. The problem is purely memory-bound, so the
+  goal is one pass with no intermediate written to memory.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, same structure (2.4&times;)</h3>
+<p>
+  Float32 alone halves the bytes of every intermediate. A careful float32 log-sum-exp (max
+  shift, tree-summed means) stays within \(10^{-6}\) relative of the float64 answer on every test,
+  so nothing is lost. Built with <code>torch.cat</code> and <code>torch.logsumexp</code>, it still
+  writes the <code>[B, 3M]</code> scores and passes over them five times, about 2.5 GB in all:
+  3 ms.
+</p>
+
+<h3>2. Let a compiler fuse it (PyTorch)</h3>
+<p>
+  <code>solution.pytorch.py</code> keeps the definition, <code>cat</code> included, but wraps it in
+  <code>torch.compile</code>. Inductor does not materialize the concatenation. It becomes indexed
+  loads from the three sources (column \(k\) of a row reads <code>q_rand</code>,
+  <code>q_curr</code> and <code>log_pi_curr</code>, or <code>q_next</code> and
+  <code>log_pi_next</code>, depending on \(k\)). These loads sit inside one <em>persistent
+  reduction</em> kernel that keeps a whole 192-score row in registers, takes its max and its sum
+  of exponentials, and writes two floats per row. Two tiny kernels then reduce the mean. Every
+  input is read exactly once: 6.5&times; faster than eager float32. The compile is specialized
+  per shape and per scalar value (<code>dynamic=False</code>), hence the raised recompile limit.
+  <code>TORCH_LOGS=output_code</code> prints the generated kernels.
+</p>
+
+<h3>3. The online log-sum-exp as a reduction operator (JAX)</h3>
+<p>
+  The same definition in JAX, with <code>jax.nn.logsumexp</code> under <code>jax.jit</code>,
+  takes 0.9 ms. XLA does fuse the concatenation into the reductions, so the scores are never
+  written, but it computes the row max and the sum of \(e^{x - \max}\) as two separate
+  reductions, and each one reads all five inputs. <code>solution.jax.py</code> instead hands
+  <code>jax.lax.reduce</code> the online log-sum-exp itself as the reduction operator: each score
+  enters as the pair \((x, 1)\), pairs merge as in Hint 3, and \((-\infty, 0)\) is the identity
+  (with a guard so that \(-\infty - (-\infty)\) does not produce NaN). The operator is
+  associative, so XLA may combine pairs in any tree it likes, and the inputs are read once.
+</p>
+
+<h3>4. An explicit online log-sum-exp, a warp per row (CUDA)</h3>
+<p>
+  <code>solution.cu</code> writes the online log-sum-exp by hand. Rather than holding a whole row in
+  registers, as Inductor's persistent reduction does, it streams the row, so any <code>M</code>
+  works with the same code. Each row goes to one warp. Lane \(l\) reads columns
+  \(l, l + 32, \dots\) of all five inputs, so every load instruction of the warp covers 128
+  consecutive bytes. The lane forms the three scores in registers and folds them into a private
+  running \((m, s)\) with a single exponential per score: either the score is the new max and the
+  old sum is rescaled by \(e^{m - m'}\), or it is added relative to the current max. This is the
+  online-softmax recurrence that FlashAttention applies across key blocks, applied here one score
+  at a time across the three sources. Columns past the end of the row are never loaded, so a lane
+  with nothing to do keeps the empty pair \((-\infty, 0)\). Five <code>__shfl_xor_sync</code>
+  rounds merge the 32 lanes' pairs (two empty pairs, from lanes past the end of a short row, are
+  skipped so that \(-\infty - (-\infty)\) never produces NaN).
+</p>
+<p>
+  Each warp accumulates \(\tau(m + \log s) - q^{\text{data}}\) over the rows it visits in a
+  grid-stride loop, and each block writes one partial sum into a fixed <code>__device__</code>
+  buffer, so nothing is allocated per call. A second, one-block kernel adds the partials in a
+  fixed order and writes \(\alpha / B\) times the total, so the result is deterministic run to
+  run, unlike a float <code>atomicAdd</code>. At <code>M</code> = 64 the kernel runs at the speed
+  of a bare <code>torch.sum</code> over the same 336 MB, and on inputs that were not just written
+  it reaches about 960 GB/s (see the table notes). A warp per row does waste lanes when rows are
+  short (at <code>M</code> = 10, 22 of 32 lanes idle), and <code>solution.cu</code> does not
+  special-case them. For such shapes, give each row a group of 8 or 16 lanes, or one thread per
+  row.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Medians of 15 runs of the performance test, measured on an RTX 4090 with
+  <code>scripts/validate.py</code> (the eager row with <code>scripts/run_solution.py</code>, which
+  times it the same way). The GPU was shared with other jobs, which made single runs slower by up
+  to 50% (the reference took 7.3 to 11 ms), and once tripled the PyTorch time to 1.3 ms. The table
+  shows typical values over four runs.
+</p>
+<p>
+  Why 0.41 ms and not 0.34? The runner writes fresh copies of the inputs right before every timed
+  call, so the last ~72 MB of them (the size of the 4090's L2 cache) are still dirty in cache, and
+  get written back to DRAM while the kernel reads. On a quiet GPU, the CUDA kernel takes 0.41 ms
+  right after such a copy, 0.36 ms once the cache has been flushed clean, and 0.35 ms on inputs
+  that were not just written. That last figure is about 960 GB/s: the floor.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, concatenation, 20+ kernels)</td><td>7.3 ms</td><td>1&times;</td></tr>
+    <tr><td>Eager float32 <code>cat</code> + <code>logsumexp</code> (step 1, not a solution file)</td><td>3.0 ms</td><td>2.4&times;</td></tr>
+    <tr><td>JAX: <code>lax.reduce</code> with the online log-sum-exp operator</td><td>0.55 ms</td><td>13&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one persistent reduction</td><td>0.46 ms</td><td>16&times;</td></tr>
+    <tr><td>CUDA: one warp per row, shuffle merge, two-pass mean</td><td>0.41 ms</td><td>18&times;</td></tr>
+    <tr><td>Bandwidth floor (336.6 MB at ~1,000 GB/s)</td><td>0.34 ms</td><td>21&times;</td></tr>
+  </tbody>
+</table>
+<p>
+  The speedup is bounded at about 20&times;: the reference is already vectorized, so all there is
+  to win is its extra passes over memory. In a real CQL step the batch is small
+  (<code>B</code> = 256, <code>M</code> = 10, about 50 KB), and fusion matters for another
+  reason: launch overhead. There the reference takes about 90 &micro;s, nearly all of it spent
+  launching its 20+ kernels. Eager float32 takes 66 &micro;s and the compiled PyTorch version 47
+  &micro;s, mostly Dynamo's guard checks. <code>solution.cu</code> has no guards to check: its
+  overhead is the call itself and its two kernel launches.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The uniform density.</strong> Importance weighting <em>subtracts</em> the proposal's
+    log density, and the uniform proposal's density on \([-1, 1]^D\) is \(0.5^D\), so the random
+    scores gain \(+D \ln 2\). Adding \(\log 0.5^D\) instead, using the one-dimensional
+    \(\log 0.5\), or forgetting it entirely all fail the example.
+  </li>
+  <li>
+    <strong>Where the temperature goes.</strong> The official code divides the whole
+    concatenation, log densities included, by \(\tau\) and multiplies the log-sum-exp by \(\tau\).
+    Dividing only Q, dropping the outer factor, or scaling the data term too are all wrong as
+    soon as \(\tau \ne 1\).
+  </li>
+  <li>
+    <strong>No \(1/(3M)\).</strong> A properly normalized importance-sampling estimate is a
+    log-<em>mean</em>-exp, and that is how the paper's Appendix F writes it. The official
+    implementation (and CORL) drop the constant, and so does this definition: a log-mean-exp is
+    off by \(\alpha\tau\log 3M\).
+  </li>
+  <li>
+    <strong>Overflow.</strong> With \(|Q|\) in the thousands and \(\tau = 0.5\), \(x / \tau\)
+    exceeds 709, so even a float64 \(\exp\) overflows. Always exponentiate relative to the max.
+  </li>
+  <li>
+    <strong>Padding with 0.</strong> A kernel that rounds a row up to its block width must make the
+    extra columns contribute nothing: skip them, as <code>solution.cu</code>'s column loop does, or
+    give them the score \(-\infty\). Filling them with 0 instead adds \(e^{0 - m}\) per padding
+    lane. When the scores are negative that is millions of times the true sum; when they are
+    positive it is a small error that only some tests catch.
+  </li>
+  <li>
+    <strong>Forgetting to rescale.</strong> When a new score, chunk or source raises the running
+    max, the old sum must be multiplied by \(e^{m - m'}\). Without it, results are right only when
+    the first value merged already holds the row max. In the example both row maxima are
+    random-action scores, so a kernel that merges source by source, random actions first, passes
+    the example with this bug.
+  </li>
+  <li>
+    <strong>The mean.</strong> Divide by <code>B</code>, not by the padded number of rows, and
+    subtract <code>q_data</code> per row before summing. With Q around 3,000, one mean of the
+    differences keeps more float32 digits than the difference of two large means.
+  </li>
+  <li>
+    <strong>Covering every row.</strong> A grid capped at a few thousand blocks needs a
+    grid-stride loop, and a finishing kernel must loop over all the per-block partials, not just
+    its first tile. Both bugs only show up when <code>B</code> is large, which is why one
+    functional test uses <code>B</code> = 262,144.
+  </li>
+  <li>
+    <strong>Which state scores the next-state actions.</strong> The official implementation
+    samples \(a' \sim \pi(\cdot \mid s')\) but evaluates \(Q(s, a')\), at the <em>current</em> state.
+    The inputs here already encode that choice. If you build the pipeline yourself, follow it, or
+    your penalty differs from the official one.
+  </li>
+  <li>
+    <strong>Performance.</strong> Materializing the <code>[B, 3M]</code> concatenation, staying in
+    float64, or launching one kernel per source and per pass each multiply the traffic. Past its
+    recompile limit, <code>torch.compile</code> falls back to eager mode with only a logged
+    warning, and the time jumps back to the eager one.
+  </li>
+</ul>

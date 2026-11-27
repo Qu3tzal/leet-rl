@@ -1,0 +1,181 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what changes between backups?</summary>
+  <p>
+    Every backup reads all of \(P\) and \(R\), but neither ever changes: only \(V\) does, and it is
+    just <code>S</code> floats per MDP. How many bytes does the reference read in total over
+    <code>K</code> backups, compared with the size of \(P\)?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: how big is one MDP?</summary>
+  <p>
+    With <code>S</code> = 64 and <code>A</code> = 4, one MDP's \(P\) is \(64 \times 4 \times 64\)
+    floats, 64 KB. An SM of an RTX 4090 has 256 KB of registers and up to 100 KB of shared memory.
+    Where could \(P\) live for all <code>K</code> backups, so that DRAM sees it only once?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one block per MDP</summary>
+  <p>
+    Give each MDP its own block, and each thread one or two rows \(P[s, a, :]\) in registers. A
+    backup is then: read \(V_k\) from shared memory, a 64-term dot product per row, a max across
+    the threads that hold the actions of the same state, and a write of \(V_{k+1}(s)\) into a
+    second buffer, with a single barrier.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: without a custom kernel</summary>
+  <p>
+    If \(P\) must be re-read every backup, it can at least come from the 72 MB L2 cache rather
+    than from DRAM: solve the MDPs in chunks small enough to stay in L2.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  Each backup of all 2,048 MDPs is one batched matrix-vector product: every MDP's
+  \([S A, S] = [256, 64]\) matrix times its \(V_k\). A matrix-vector product does 2 FLOPs per
+  matrix element read, so it is memory-bound, and the reference reads the whole of \(P\) from
+  DRAM on every one of its 100 backups. In float64, \(P\) is 268 MB: that is 26.8 GB of traffic,
+  about 27 ms at the RTX 4090's ~1,000 GB/s, close to the ~30 ms it takes. The same loop in
+  float32 halves the bytes and runs in about 15 ms, still 13.4 GB of traffic.
+</p>
+<p>
+  The work does not need that traffic. \(P\) never changes, so it can be read once: 134 MB of
+  \(P\), 2 MB of \(R\) and 0.5 MB of \(V\), a <strong>0.14 ms</strong> floor. The arithmetic is
+  \(2 \times M \times S A \times S \times K = 6.7\) GFLOP, <strong>0.08 ms</strong> at ~80 TFLOP/s.
+  Reading \(P\) once raises the arithmetic intensity from 0.5 to \(K / 2 = 50\) FLOP per byte,
+  close to the RTX 4090's balance point of ~80 FLOP/B: a kernel that keeps \(P\) on-chip is
+  limited by memory and compute about equally at <code>K</code> = 100, and by compute alone from
+  <code>K</code> &asymp; 160.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Re-read P from L2, not DRAM (PyTorch, JAX)</h3>
+<p>
+  <code>torch.baddbmm(R, P, V, alpha=gamma)</code> computes \(R + \gamma P V\) for all MDPs in one
+  cuBLAS call, and <code>amax</code> takes the max over actions. On all 2,048 MDPs at once that is
+  the 15 ms float32 loop above. The RTX 4090 has a 72 MB L2 cache, though, and a chunk of 576 MDPs
+  (36 MB, half of it) can stay there for all its 100 backups, so only the first one reads DRAM:
+  <code>solution.pytorch.py</code> sizes the chunks from
+  <code>torch.cuda.get_device_properties(...).L2_cache_size</code>.
+</p>
+<p>
+  Chunking alone did not help in the runner, which copies fresh inputs before every timed run:
+  the profiler showed the cuBLAS matrix-vector kernel reading each chunk at DRAM speed, about
+  half as fast as the same loop on inputs that had been sitting in memory, which ran from L2. A
+  plausible explanation is that the kernel loads the matrix with an evict-first cache hint, which
+  is the right choice for a one-shot matrix-vector product: its lines then never displace the
+  L2's recently written ones, and only evict each other. Whatever the mechanism, one ordinary read
+  of the chunk first (<code>pc.amax()</code>, one pass over 36 MB) pulls it into L2, and the loop
+  drops from 15 ms to under 9 ms. Cache behavior is part of the performance contract; measure
+  it in the setting that counts.
+</p>
+<p>
+  The JAX solution does the same with <code>lax.map</code> over chunks and a
+  <code>lax.fori_loop</code> over backups, which keeps the loop on the device; XLA's own kernels
+  did not need the extra read. Both still re-read 13.4 GB of \(P\), now at L2 rather than DRAM
+  bandwidth, and stay about 50 times above the floor.
+</p>
+
+<h3>2. P in registers, rows per thread, one barrier per backup (CUDA)</h3>
+<p>
+  <code>solution.cu</code> launches one block per MDP. The block loads its MDP's \(P\) from DRAM
+  once, into registers, then runs all <code>K</code> backups on-chip with only \(V\) changing, so
+  DRAM traffic drops 100-fold. The layout of \(P\) across the threads then sets the cost of a
+  backup. Spreading the lanes of a warp along the contiguous axis \(s'\) would coalesce the load
+  best, but \(s'\) is exactly the axis each row sums over: every row would then be reduced across
+  lanes, with rounds of shuffles per row and per backup, and the shuffles, not the FMAs, would
+  become the bottleneck. The kernel gives each thread whole rows instead, so the dot products stay
+  in registers and only the max over actions crosses lanes.
+</p>
+<p>
+  Thread \(t\) owns state \(s = t / 2\) and two of its actions, \(2h\) and \(2h + 1\) with
+  \(h = t \bmod 2\): two rows of \(P\), 128 registers. A backup costs each warp 16 shared-memory
+  loads of \(V_k\) (128-bit, all lanes at the same address, so they broadcast), 128 FMAs on four
+  independent accumulator chains per row, one shuffle to combine the two threads of a state, and
+  one barrier. Double-buffering \(V\) is what makes one barrier enough: iteration \(k\) reads
+  buffer \(k \bmod 2\) and writes the other, so a fast warp can never overwrite values a slow warp
+  is still reading.
+</p>
+<p>
+  Two rows per thread matter more than they seem. With one row per thread (256 threads), the
+  compiled loop issues 97 instructions per backup for 64 FMAs; with two rows it issues 166 for
+  128, because the same 16 loads of \(V\) feed twice as many FMAs. At 168 registers per thread,
+  three blocks fit on an SM (\(3 \times 128 \times 168 = 64{,}512\) of its 65,536 registers), so
+  one block's barrier or loads overlap the others' FMAs.
+  Owning two <em>adjacent</em> rows (512 contiguous bytes per thread) also mattered for the load
+  phase: it went from 0.35 ms with actions \(h\) and \(h + 2\) to 0.22 ms. Every
+  register index must be a compile-time constant, hence the fully unrolled loops over 64 padded
+  columns; a dynamically indexed <code>p[]</code> would be spilled to local memory.
+</p>
+<p>
+  What is left: one block loads its \(P\), then computes, and three blocks per SM only partly
+  overlap those phases. Timed in isolation with CUDA events, the load phase alone takes 0.22 ms
+  and the backups about 0.15 ms (~1.5 &micro;s each, half of peak FMA throughput), and together
+  they take about 0.23 ms (the runner's 0.28 ms also covers the host-side call, on freshly
+  written inputs).
+  A <code>ld.global.L2::256B</code> prefetch hint brings the load phase alone down to the 0.15 ms
+  of a plain read of \(P\), yet it barely changes the total, so the solution leaves it out.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, as timed by <code>scripts/validate.py</code> (typical
+  of three runs), measured on an RTX 4090 shared with other work:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, P re-read from DRAM every backup)</td><td>29.6 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: <code>baddbmm</code> + <code>amax</code>, L2-sized chunks</td><td>8.7 ms</td><td>3.4&times;</td></tr>
+    <tr><td>JAX: <code>lax.map</code> over L2-sized chunks, <code>fori_loop</code></td><td>6.5&ndash;7.1 ms</td><td>~4.4&times;</td></tr>
+    <tr><td>CUDA: two rows per thread, three MDPs per SM</td><td>0.28&ndash;0.29 ms</td><td>~105&times;</td></tr>
+    <tr><td>Floor: 137 MB at ~1,000 GB/s (the 6.7 GFLOP take 0.08 ms at ~80 TFLOP/s)</td><td>0.14 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>In-place updates.</strong> Sutton &amp; Barto's pseudocode overwrites \(V(s)\) during the
+    sweep (Gauss-Seidel). It converges to the same \(V^*\), often faster, but after <code>K</code>
+    sweeps it is not \(V_K\). On a GPU the same mistake is a race: a single \(V\) buffer that some
+    warps update while others still read it. The corridor test, with goals at both ends and
+    <code>K</code> shorter than the corridor, catches sweeps in either direction.
+  </li>
+  <li>
+    <strong>Counting backups.</strong> \(V_0 = 0\) and there are exactly <code>K</code> backups:
+    <code>K</code> = 0 must still write zeros, and starting from \(V = \max_a R\) is already one
+    backup ahead. With \(\gamma\) = 1 an off-by-one never fades away.
+  </li>
+  <li>
+    <strong>The max over actions.</strong> Start it from \(-\infty\) (or from the first action),
+    never from 0: with negative rewards, 0 wins. The same holds for padding: padded actions need
+    \(R = -\infty\), and padded states, whose Q values are then all \(-\infty\), must stay 0 in
+    the next backup's \(V\) (<code>solution.cu</code> never writes them), because
+    \(-\infty \times 0\) is NaN. Zero all 64 entries of the shared \(V\) buffers too, even when
+    the block has only 32 threads: uninitialized shared memory times a zero column of \(P\) is NaN
+    whenever the garbage happens to be NaN.
+  </li>
+  <li>
+    <strong>Layout.</strong> Here \(P\) is state-major, <code>[M, S, A, S]</code>, while
+    pymdptoolbox uses action-major <code>[A, S, S]</code>. Reading one as the other still produces
+    plausible numbers. And the sum runs over \(s'\), the last axis, not over \(s\).
+  </li>
+  <li>
+    <strong>Precision.</strong> Halving the traffic with a bfloat16 copy of \(P\) rounds every
+    probability by up to 0.4%, so rows no longer sum to 1: each backup then leaks or creates a
+    little value, and over a horizon of ~100 backups \(V\) moves by a few percent, far outside
+    the tolerance. TF32 matrix products, with 10-bit mantissas, would fail the same way. And the discount multiplies
+    only the future: \(R + \gamma P V\).
+  </li>
+  <li>
+    <strong>Performance traps.</strong> A loop of framework calls re-reads \(P\) from memory every
+    backup, so no amount of fusion inside one backup approaches the floor: the loop over backups
+    has to move inside the kernel. In CUDA, check the register count (<code>-Xptxas -v</code>):
+    spilling \(P\) to local memory, or one block per SM because of too many registers, gives back
+    most of the gain.
+  </li>
+</ul>

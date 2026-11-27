@@ -1,0 +1,203 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: scatter or gather?</summary>
+  <p>
+    As written, each source atom <em>sends</em> its probability to two target atoms. That is a
+    scatter: many sources can hit the same target, so parallel writes collide and need atomics.
+    Turn it around and ask which sources can send anything to target atom \(k\). The hat-kernel
+    form of the definition, \(m_{ik} = \sum_j p_{ij} \max(0, 1 - |b_{ij} - k|)\), answers that.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: where does source j land?</summary>
+  <p>
+    Divide everything by \(\Delta z\). With \(g = \gamma (1 - d)\) and
+    \(c = (r - (1 - g) v_{\min}) / \Delta z\), source \(j\) lands at
+    \(b_j = \operatorname{clip}(c + g j, 0, K - 1)\): affine and nondecreasing in \(j\). So the
+    sources within one atom of target \(k\) form a <em>contiguous</em> range of \(j\), about
+    \(2 / g\) long. Which rows break that bound, and what do they look like instead?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: what has to touch memory?</summary>
+  <p>
+    <code>next_probs</code> and <code>log_probs</code> in and <code>projected</code> out: 12 bytes
+    per element. Everything else (\(b\), the weights, the indices, each row's cross-entropy) can
+    live in registers, and the loss can be accumulated while \(m\) is still there.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: the l == u case without a special case</summary>
+  <p>
+    Use \(l = \min(\lfloor b \rfloor, K - 2)\) and \(f = b - l\), and send \(p (1 - f)\) to
+    \(l\) and \(p f\) to \(l + 1\). An integer \(b\) gives \(f = 0\), and \(b = K - 1\) gives
+    \(l = K - 2\), \(f = 1\). Both indices are always valid.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the textbook scatter, done in float64: \(\hat{T}z\), \(b\), its floor and
+  ceiling, two weight arrays, a <code>where</code> for the <code>l == u</code> case, two flat int64
+  index arrays and two <code>index_add_</code> passes, then a product and a reduction for the loss.
+  Every one of those is a full <code>[B, K]</code> array of 8-byte values, 214 MB at the
+  performance size. That is about two dozen full passes and over 10 GB of memory traffic, about
+  1.8 GB of temporaries, and float64 atomics on top.
+</p>
+<p>
+  The work that must happen is one read of <code>next_probs</code> and <code>log_probs</code>
+  (107 MB each), one write of <code>projected</code> (107 MB), plus 2.6 MB of rewards and dones:
+  <strong>323 MB</strong>, or <strong>0.32 ms</strong> at the RTX 4090's ~1,000 GB/s. The
+  arithmetic is small: a gather that visits only each target's window does about 5 multiply-adds
+  per output. So this is a memory-bound problem, and the goal is a single pass with the loss fused
+  in.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Vectorize in float32 and drop the special case (PyTorch)</h3>
+<p>
+  <code>solution.pytorch.py</code> computes \(b = \operatorname{clip}(c + g j, 0, K - 1)\) from
+  two <code>[B]</code> vectors with one <code>addcmul</code>. It splits with
+  \(l = \min(\lfloor b \rfloor, K - 2)\) (hint 4, so no <code>where</code>), and calls
+  <code>scatter_add_</code> along dimension 1, so no flat row offsets are needed. The loss is one
+  <code>torch.dot</code> over all \(B K\) elements, so no product array is materialized and
+  nothing is copied to the host. That is about 3&times; faster than the reference. The limit is
+  the scatter itself: <code>scatter_add_</code> needs int64 index tensors (8 bytes per element,
+  twice the size of the data), and each step is still a full pass over memory, about 13 of them,
+  or 3.9 GB. Wrapping the projection in <code>torch.compile</code> fuses the elementwise work,
+  but in our measurements it only reached about 3.3 ms: the compiled scatter still adds floats
+  into global memory with atomics, two per element.
+</p>
+
+<h3>2. The same split as a segment sum (JAX)</h3>
+<p>
+  <code>solution.jax.py</code> writes the projection the way JAX likes to: every
+  <code>(row, source)</code> pair adds its two pieces to the flat segments \(iK + l\) and
+  \(iK + l + 1\) with <code>jax.ops.segment_sum</code>. The whole function is jitted, so XLA
+  fuses the elementwise math, and the segment ids are int32 rather than int64. It runs about
+  3&times; faster than the eager PyTorch version. The dense hat-kernel form used by
+  Dopamine and rlax, <code>sum(max(0, 1 - |b[:, None, :] - k[:, None]|) * p[:, None, :], -1)</code>,
+  is the other natural array formulation. XLA never materializes its <code>[B, K, K]</code> tensor,
+  but it evaluates \(K^2\) weights per row and measured about twice as slow as the segment sum.
+</p>
+
+<h3>3. Gather from a window (CUDA)</h3>
+<p>
+  <code>solution.cu</code> turns the scatter around (hint 1): one thread computes each output
+  element, row \(i\) and target atom \(k\), in a register, from the sources that can reach it.
+  There are no atomics, <code>projected</code> needs no zero fill, and every output is written
+  exactly once. Target \(k\) only hears from sources with \(k - 1 \lt c + g j \lt k + 1\), and
+  solving for \(j\) gives its window: about \(2 / \gamma \approx 2\) sources, padded by one on each
+  side against rounding, so about 4 at \(\gamma = 0.99\). Because the weights are evaluated
+  exactly, a padded source just adds 0. Two cases break that bound:
+</p>
+<ul>
+  <li><strong>Terminal rows</strong> (\(g = 0\)): every source lands on the same point
+    \(\operatorname{clip}(c)\). The one or two targets within one atom of it get a window that
+    covers the whole row, and every other target gets an empty one.</li>
+  <li><strong>Clipped sources</strong> sit exactly on atom 0 or <code>K - 1</code>, so the windows of
+    those two targets simply extend to the end of the row.</li>
+</ul>
+<p>
+  Each 128-thread block takes 16 rows. Those rows are one contiguous slice of every
+  <code>[B, K]</code> tensor, so the block stages its <code>next_probs</code> in shared memory with
+  one flat, perfectly coalesced loop, whatever <code>K</code> is. Each thread then owns flat
+  elements <code>e</code> of the tile (row <code>e / K</code>, atom <code>e % K</code>), so the
+  warp's lanes are all busy even though 51 is not a multiple of 32. A thread computes its target's
+  window, sums it from shared memory, writes <code>projected</code> coalesced, and accumulates
+  \(m \cdot \log q\) in the same register, so \(m\) is never read back from memory for the loss.
+  Terminal rows go through the same loop with the windows above, which costs little because
+  terminal rows are rare. Block partials go to a <code>__device__</code> array, and a second
+  one-block kernel reduces them in a fixed order, so the loss is reproducible bit for bit. Float
+  atomics into a single value would add in a different order on every run.
+</p>
+<p>
+  The obvious alternative loops over all <code>K</code> sources for every target, which is the
+  dense hat kernel. It needs no window logic at all, but it evaluates \(K^2 = 2{,}601\) weights per
+  row: 51 per output instead of about 4. At <code>K</code> = 51 that arithmetic is no longer
+  hidden under the memory traffic, which is also why the dense form measured about twice as slow
+  as the segment sum in JAX (step 2).
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090. The GPU is shared with other
+  work, so these are typical values over several runs. Under load, the memory-heavy versions slow
+  down the most: the reference reached 20.5 ms, while the CUDA kernel stayed at 0.40 ms.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 scatter with <code>index_add_</code>)</td><td>13.6 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: float32, two <code>scatter_add_</code>, loss as one dot product</td><td>4.3 ms</td><td>3.2&times;</td></tr>
+    <tr><td>JAX: <code>segment_sum</code></td><td>1.4 ms</td><td>10&times;</td></tr>
+    <tr><td>CUDA: windowed gather from shared memory, fused loss</td><td>0.39 ms</td><td>35&times;</td></tr>
+    <tr><td>Bandwidth floor (323 MB at ~1,000 GB/s)</td><td>0.32 ms</td><td>42&times;</td></tr>
+  </tbody>
+</table>
+<p>
+  The CUDA kernel reaches about 80% of the bandwidth floor. The reference is already vectorized,
+  so its cost is extra traffic (about 40 times the minimum) rather than thousands of tiny launches.
+  That is why, against the 13.6 ms above, 42&times; is the ceiling for any implementation.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Losing the mass when b lands on an atom.</strong> With \(l = \lfloor b \rfloor\) and
+    \(u = \lceil b \rceil\), an integer \(b\) gives \(u - b = b - l = 0\), so the textbook update
+    silently drops that source. This happens all the time, not just in corner cases: a terminal
+    transition with a reward on an atom, \(r = 0\) with \(\gamma = 1\), and every clipped source
+    (\(b = 0\) or \(K - 1\) exactly). CleanRL adds <code>(l == u)</code> to the lower weight.
+    Rainbow-style code moves \(l\) down or \(u\) up when they coincide, and needs <em>both</em>
+    moves: at \(b = 0\) there is no atom below. The hat kernel, or hint 4's \(\min(\lfloor b
+    \rfloor, K - 2)\), has no special case to forget.
+  </li>
+  <li>
+    <strong>Clip before splitting.</strong> Atoms pushed past \(v_{\min}\) or \(v_{\max}\) must give
+    their whole mass to the end atom. CleanRL's formula happens to survive an unclipped \(b\),
+    because both clamped indices coincide and its two weights still add up to \(p\). The
+    <code>where</code>-style fix does not. Clip \(\hat{T}z\) (or \(b\)) and do not rely on luck.
+  </li>
+  <li>
+    <strong>Rounding can push b past K - 1.</strong> Even with \(\hat{T}z = v_{\max}\) exactly, the
+    float32 quotient \((v_{\max} - v_{\min}) / \Delta z\) can round to \(K - 1 + 8 \cdot 10^{-6}\),
+    and then \(\lceil b \rceil = K\). <code>scatter_add_</code> fails with an out-of-bounds index,
+    and a raw kernel quietly writes into the next row, or past the end of the buffer for the last
+    one. Clamp \(b\) to \([0, K - 1]\).
+  </li>
+  <li>
+    <strong>Compute \(\Delta z\) from its definition.</strong> CleanRL takes
+    <code>delta_z = atoms[1] - atoms[0]</code>. In float32 that difference keeps the rounding error
+    of \(z_1\), which is of the order of \(|v_{\min}|\). Relative to \(\Delta z\) that error can be
+    \(K - 1\) times float32's precision, and \(b\) multiplies it by up to \(K - 1\) again, so the
+    error in \(b\) grows like \(K^2\). A faithful CleanRL port fails the <code>K</code> = 124 and
+    <code>K</code> = 128 functional tests by about \(10^{-4}\). Use
+    \((v_{\max} - v_{\min}) / (K - 1)\).
+  </li>
+  <li>
+    <strong>Terminal transitions do not bootstrap.</strong> With <code>dones[i] = 1</code>, every
+    atom maps to \(r_i\) and the target is a point mass (on one or two atoms). Inverting or
+    ignoring the mask is the classic bug, and <code>gamma</code> = 0 must give the same result on
+    every row.
+  </li>
+  <li>
+    <strong>The loss.</strong> It is a mean over the <code>B</code> rows, not over all \(B K\)
+    elements. Use <code>log_probs</code> as given: CleanRL clamps the online probabilities to
+    \([10^{-5}, 1 - 10^{-5}]\) before the log, which is a stability choice that changes the value.
+    In a training loop, <code>projected</code> is a fixed target: compute it without gradients.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> Float atomics make the loss nondeterministic, and they
+    contend exactly where C51 piles up mass: on a terminal row, or with a small
+    <code>gamma</code>, all <code>K</code> sources hit the same one or two atoms. A windowed gather
+    has to treat \(g = 0\) separately (its window is the whole row), and with a small
+    <code>gamma</code> the windows grow like \(2 / \gamma\). The lanes of a warp step through their
+    window loops together, so a warp runs as long as its widest window: keep the clipped and
+    terminal cases out of the loop where you can. <code>solution.cu</code> lets the one or two
+    targets next to a terminal row's landing point sum the whole row, which is cheap only because
+    terminal rows are rare. If they were common, a closed form would remove that loop (none of the
+    solutions implements it): on a terminal row, target \(k\) receives the row's total mass times
+    \(\max(0, 1 - |\operatorname{clip}(c) - k|)\).
+  </li>
+</ul>

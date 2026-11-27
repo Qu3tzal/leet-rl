@@ -1,0 +1,161 @@
+<p>
+  Implement one complete Proximal Policy Optimization (PPO) update step for a small actor-critic
+  network, from a minibatch to updated parameters. After every rollout, PPO runs several epochs of
+  minibatch optimization on the same data: for each minibatch it evaluates the clipped surrogate
+  loss, back-propagates, clips the global gradient norm and takes an Adam step. That inner loop
+  runs hundreds of times per rollout, and with the small networks typical of PPO each step does
+  little arithmetic but launches dozens of tiny kernels (forward, autograd's backward, the norm, the
+  optimizer). Doing the whole step in a handful of kernels, with a hand-derived backward pass, is
+  what this challenge is about.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(obs, actions, old_log_probs, advantages, returns, params, adam_m, adam_v, loss, step, clip_eps, vf_coef, ent_coef, lr, beta1, beta2, adam_eps, max_grad_norm, B, D, H, A)</code> with the signature unchanged</li>
+  <li>Update <code>params</code>, <code>adam_m</code> and <code>adam_v</code> (each of shape <code>[P]</code>) in place, and write the loss evaluated at the incoming parameters into <code>loss[0]</code></li>
+  <li>How you compute the gradient is up to you (autograd is allowed), but the fast solutions derive it by hand</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <strong>Parameters.</strong> All parameters live in one flat float32 vector <code>params</code> of
+  length \(P = H(D + A + 2) + A + 1\), in this order (matrices row-major):
+</p>
+<table>
+  <thead><tr><th>Tensor</th><th>Shape</th><th>Offset in <code>params</code></th></tr></thead>
+  <tbody>
+    <tr><td>\(W_1\)</td><td>[D, H]</td><td>0 (element \((d, j)\) at \(dH + j\))</td></tr>
+    <tr><td>\(b_1\)</td><td>[H]</td><td>\(DH\)</td></tr>
+    <tr><td>\(W_\pi\)</td><td>[H, A]</td><td>\(DH + H\) (element \((j, a)\) at offset \(+\, jA + a\))</td></tr>
+    <tr><td>\(b_\pi\)</td><td>[A]</td><td>\(DH + H + HA\)</td></tr>
+    <tr><td>\(w_v\)</td><td>[H]</td><td>\(DH + H + HA + A\)</td></tr>
+    <tr><td>\(b_v\)</td><td>[1]</td><td>\(DH + 2H + HA + A\)</td></tr>
+  </tbody>
+</table>
+<p>
+  <code>adam_m</code> and <code>adam_v</code> use the same layout. <strong>Network</strong> (a shared
+  tanh trunk with a policy head and a value head), for the <code>B</code> rows of <code>obs</code>
+  (<code>[B, D]</code>, row-major):
+</p>
+\[
+h = \tanh(\text{obs}\, W_1 + b_1) \in \mathbb{R}^{B \times H}, \qquad
+z = h\, W_\pi + b_\pi \in \mathbb{R}^{B \times A}, \qquad
+V = h\, w_v + b_v \in \mathbb{R}^{B}
+\]
+<p>
+  <strong>Loss.</strong> With \(\log \pi_b = \operatorname{log\_softmax}(z_b)\), sample \(b\) took
+  action \(a_b\) = <code>actions[b]</code>, and \(\hat A_b\) = <code>advantages[b]</code> is used
+  exactly as given (no normalization inside the step):
+</p>
+\[
+r_b = \exp\big(\log \pi_b(a_b) - \text{old_log_probs}_b\big), \qquad
+L^{\text{clip}} = -\frac{1}{B} \sum_b \min\!\big(r_b \hat A_b,\ \operatorname{clip}(r_b, 1 - \epsilon, 1 + \epsilon)\, \hat A_b\big)
+\]
+\[
+L^{V} = \frac{1}{2B} \sum_b \big(V_b - \text{returns}_b\big)^2, \qquad
+\mathcal{H} = \frac{1}{B} \sum_b \Big(-\sum_a \pi_b(a) \log \pi_b(a)\Big)
+\]
+\[
+\text{loss} = L^{\text{clip}} + c_v\, L^{V} - c_e\, \mathcal{H}
+\]
+<p>
+  with \(\epsilon\) = <code>clip_eps</code>, \(c_v\) = <code>vf_coef</code>, \(c_e\) =
+  <code>ent_coef</code>. This is CleanRL's formulation (the value loss carries the factor
+  \(\tfrac12\) and is not clipped). <code>old_log_probs</code>, <code>advantages</code> and
+  <code>returns</code> are constants: the gradient \(g = \nabla_{\text{params}}\, \text{loss}\) flows
+  only through the network. Where the minimum picks the clipped term, that sample contributes no
+  policy gradient; the inputs keep every ratio at least 0.02 away from \(1 \pm \epsilon\), so the
+  branch never depends on rounding.
+</p>
+<p>
+  <strong>Gradient clipping</strong> over all \(P\) entries at once, as
+  <code>torch.nn.utils.clip_grad_norm_</code> does:
+  \(g \leftarrow g \cdot \min\!\big(1,\ \text{max_grad_norm} / (\lVert g \rVert_2 + 10^{-6})\big)\).
+</p>
+<p>
+  <strong>Adam</strong>, exactly as <code>torch.optim.Adam</code> (no weight decay, no AMSGrad), with
+  \(t\) = <code>step</code> \(\ge 1\); <code>adam_m</code> and <code>adam_v</code> hold the state after
+  \(t - 1\) updates:
+</p>
+\[
+m \leftarrow \beta_1 m + (1 - \beta_1)\, g, \qquad
+v \leftarrow \beta_2 v + (1 - \beta_2)\, g^2
+\]
+\[
+\text{params} \leftarrow \text{params} - \frac{\text{lr}}{1 - \beta_1^t} \cdot
+\frac{m}{\sqrt{v} \big/ \sqrt{1 - \beta_2^t} + \text{adam_eps}}
+\]
+<p>
+  Note where \(\text{adam_eps}\) goes: it is added to the bias-corrected \(\sqrt{\hat v}\), not to
+  \(\sqrt{v}\) before the correction.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = <code>D</code> = <code>H</code> = <code>A</code> = 2 (so \(P = 15\)),
+  <code>step</code> = 1, <code>clip_eps</code> = 0.2, <code>vf_coef</code> = 0.5,
+  <code>ent_coef</code> = 0.01, <code>lr</code> = 0.01, <code>beta1</code> = 0.9,
+  <code>beta2</code> = 0.999, <code>adam_eps</code> = 1e-8, <code>max_grad_norm</code> = 0.25,
+  <code>adam_m</code> = <code>adam_v</code> = 0 and
+</p>
+\[
+\text{obs} = \begin{bmatrix} 1 & -0.5 \\ 0.5 & 2 \end{bmatrix}, \quad
+W_1 = \begin{bmatrix} 0.5 & -0.25 \\ 0.25 & 0.75 \end{bmatrix}, \quad
+b_1 = \begin{bmatrix} 0.1 & -0.1 \end{bmatrix}, \quad
+W_\pi = \begin{bmatrix} 1 & -1 \\ 0.5 & 0.25 \end{bmatrix}, \quad
+b_\pi = \begin{bmatrix} 0 & 0.2 \end{bmatrix}, \quad
+w_v = \begin{bmatrix} 0.8 & -0.6 \end{bmatrix}, \quad
+b_v = 0.05
+\]
+<pre>
+params        = [0.5, -0.25, 0.25, 0.75, 0.1, -0.1, 1, -1, 0.5, 0.25, 0, 0.2, 0.8, -0.6, 0.05]
+actions       = [1, 0]
+old_log_probs = [-1.3, -0.5]
+advantages    = [1, -0.5]
+returns       = [0.5, -0.2]
+</pre>
+<p>
+  The forward pass gives \(V = [0.775782, 0.089767]\), \(\log \pi(a) = [-0.992517, -0.221225]\) and
+  ratios \(r = [1.359997, 1.321510]\). Both ratios exceed \(1 + \epsilon = 1.2\), but only sample 0
+  is clipped: its advantage is positive, so the minimum picks \(1.2 \cdot 1\) and it contributes no
+  policy gradient. Sample 1 has a negative advantage, so the minimum keeps the unclipped
+  \(r_1 \hat A_1 = -0.660755\) and its gradient. Then \(L^{\text{clip}} = -0.269622\),
+  \(L^V = 0.040005\), \(\mathcal{H} = 0.578781\), and \(\lVert g \rVert_2 = 0.331853\), so the gradient
+  is scaled by \(0.25 / 0.331854 = 0.753342\). At step 1 with zero moments, Adam moves every
+  parameter by \(\text{lr} \cdot g / (|g| + \text{adam_eps}) \approx \pm 0.01\), against the sign of
+  its gradient:
+</p>
+<pre>
+params = [0.49, -0.24, 0.24, 0.76, 0.09, -0.09, 0.99, -0.99, 0.49, 0.26, -0.01, 0.21, 0.79, -0.61, 0.04]
+adam_m = [0.00718203, -0.00218252, 0.0133498, -0.000129256, 0.0109467, -0.00245375, 0.00349192,
+          -0.00349192, 0.00426669, -0.00426669, 0.00506967, -0.00506967, 0.00606834, 0.0014466,
+          0.0106513]
+adam_v = [5.15815e-06, 4.7634e-07, 1.78217e-05, 1.6707e-09, 1.19829e-05, 6.02087e-07, 1.21935e-06,
+          1.21935e-06, 1.82046e-06, 1.82046e-06, 2.57015e-06, 2.57015e-06, 3.68247e-06, 2.09264e-07,
+          1.13451e-05]
+loss   = [-0.255408]
+</pre>
+<p>
+  (<code>adam_m</code> = \(0.1\, g\) and <code>adam_v</code> = \(0.001\, g^2\) for the clipped gradient
+  \(g\). The parameters are rounded to 6 decimals.)
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 16,384, 1 &le; <code>D</code> &le; 128, 1 &le; <code>H</code> &le; 256, 2 &le; <code>A</code> &le; 32</li>
+  <li><code>obs</code>, <code>old_log_probs</code>, <code>advantages</code>, <code>returns</code>, <code>params</code>, <code>adam_m</code>, <code>adam_v</code> and <code>loss</code> are float32; <code>actions</code> is int32 with 0 &le; <code>actions[b]</code> &lt; <code>A</code></li>
+  <li><code>step</code> &ge; 1; <code>adam_v</code> &ge; 0, and both moments are zero when <code>step</code> = 1</li>
+  <li><code>clip_eps</code> &ge; 0, <code>vf_coef</code> &ge; 0, <code>ent_coef</code> &ge; 0, <code>lr</code> &gt; 0, 0 &le; <code>beta1</code> &lt; 1, 0 &le; <code>beta2</code> &le; 0.999, <code>adam_eps</code> &gt; 0, <code>max_grad_norm</code> &gt; 0</li>
+  <li>Every probability ratio \(r_b\) is at least 0.02 away from \(1 - \epsilon\) and \(1 + \epsilon\)</li>
+  <li>Performance is measured with <code>B</code> = 4,096, <code>D</code> = 64, <code>H</code> = 256, <code>A</code> = 16, <code>step</code> = 100, <code>clip_eps</code> = 0.2, <code>vf_coef</code> = 0.5, <code>ent_coef</code> = 0.01, <code>lr</code> = 2.5e-4, <code>beta1</code> = 0.9, <code>beta2</code> = 0.999, <code>adam_eps</code> = 1e-5, <code>max_grad_norm</code> = 0.5</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1412.6980">Adam: A Method for Stochastic Optimization, Kingma and Ba (2014)</a></li>
+  <li><a href="https://arxiv.org/abs/1211.5063">On the difficulty of training recurrent neural networks, Pascanu et al. (2012)</a> (gradient-norm clipping)</li>
+  <li><a href="https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/">The 37 Implementation Details of Proximal Policy Optimization, Huang et al. (2022)</a></li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/ppo.py">CleanRL's <code>ppo.py</code></a>, and PyTorch's <a href="https://pytorch.org/docs/stable/generated/torch.optim.Adam.html"><code>torch.optim.Adam</code></a> and <a href="https://pytorch.org/docs/stable/generated/torch.nn.utils.clip_grad_norm_.html"><code>clip_grad_norm_</code></a></li>
+</ul>

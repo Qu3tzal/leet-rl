@@ -1,0 +1,132 @@
+<p>
+  Turn raw Atari screens into the observations a DQN agent sees, for a batch of <code>N</code>
+  environments, and push them onto each environment's frame stack. Since Mnih et al. (2015), DQN
+  and its successors (Double DQN, Rainbow, and PPO or IMPALA when they play Atari) never look at
+  the 210 &times; 160 RGB screen. Each agent step repeats the action for several emulator frames
+  and takes the pixelwise max of the last two, because many games draw some sprites only on
+  alternate frames. The result is converted to grayscale and shrunk to 84 &times; 84, and the
+  network receives the last 4 such frames stacked, so it can perceive motion. This runs on every
+  step of every environment. With batched or GPU emulators (EnvPool, CuLE), it sits on the hot path
+  between the emulator and the Q-network.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(frames, dones, stack, N)</code> with the signature unchanged</li>
+  <li>Update <code>stack</code>, of shape <code>[N, 4, 84, 84]</code>, in place: it holds each environment's frame stack before the call and must hold the updated stack after it</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>frames[n, f, y, x, c]</code> is channel <code>c</code> (0 = red, 1 = green, 2 = blue) of row
+  <code>y</code> (0&ndash;209), column <code>x</code> (0&ndash;159) of frame <code>f</code> of
+  environment <code>n</code>, where frames 0 and 1 are the last two emulator frames of the action
+  repeat. <code>stack[n, k]</code> is slot <code>k</code> of environment <code>n</code>'s stack,
+  oldest first: slot 3 is the most recent frame. For every environment, compute the new frame
+  \(F\) in four steps:
+</p>
+<ol>
+  <li>
+    <strong>Max over the two frames, per channel:</strong>
+    \(M_{y,x,c} = \max(\text{frames}_{n,0,y,x,c}, \; \text{frames}_{n,1,y,x,c})\).
+  </li>
+  <li>
+    <strong>Luminance</strong> (ITU-R BT.601 weights), as a real number, not rounded:
+    \(Y_{y,x} = 0.299\, M_{y,x,0} + 0.587\, M_{y,x,1} + 0.114\, M_{y,x,2}\).
+  </li>
+  <li>
+    <strong>Bilinear resize to 84 &times; 84</strong> with half-pixel centers and no antialiasing,
+    which is <code>torch.nn.functional.interpolate(mode="bilinear", align_corners=False, antialias=False)</code>.
+    Along an axis of input length \(L\), output index \(i\) (0&ndash;83) samples the source
+    coordinate
+    \[
+    s = \max\!\left(\left(i + \tfrac{1}{2}\right) \frac{L}{84} - \tfrac{1}{2}, \; 0\right), \qquad
+    i_0 = \lfloor s \rfloor, \quad i_1 = \min(i_0 + 1, \, L - 1), \quad \lambda = s - i_0.
+    \]
+    With \((i_0, i_1, \lambda)\) for row \(i\) (\(L = 210\), so \(s = 2.5\,i + 0.75\)) and
+    \((j_0, j_1, \mu)\) for column \(j\) (\(L = 160\), so \(s = (160\,j + 38) / 84\)):
+    \[
+    P_{i,j} = (1 - \lambda) \big[(1 - \mu)\, Y_{i_0, j_0} + \mu\, Y_{i_0, j_1}\big]
+            + \lambda \big[(1 - \mu)\, Y_{i_1, j_0} + \mu\, Y_{i_1, j_1}\big].
+    \]
+    At these sizes the clamps never act, and no source coordinate is an integer. Each output
+    pixel reads only 2 &times; 2 source pixels, so one raw row in five is never read
+    (rows 2, 7, 12, &hellip;).
+  </li>
+  <li>
+    <strong>Round</strong> to the nearest integer and saturate to <code>[0, 255]</code>:
+    \(F_{i,j} = \min(\max(\operatorname{round}(P_{i,j}), 0), 255)\), stored as uint8.
+  </li>
+</ol>
+<p>Then update the stack:</p>
+<ul>
+  <li>
+    <code>dones[n] = 0</code>: drop the oldest frame and append the new one, so that
+    <code>stack[n]</code> becomes (old slot 1, old slot 2, old slot 3, \(F\)).
+  </li>
+  <li>
+    <code>dones[n] = 1</code>: these frames are the first observation of a new episode. An
+    auto-resetting vector environment returns the reset observation of the next episode on the
+    step that ends one, so no old frame may be stacked with it. All four slots become \(F\), as in
+    OpenAI Baselines' <code>FrameStack</code> and Gymnasium's <code>FrameStackObservation</code>
+    (Stable-Baselines3's <code>VecFrameStack</code> fills them with zeros instead).
+  </li>
+</ul>
+<p>
+  <strong>Comparison.</strong> The result must match exactly, with one allowance. Where the
+  exact value of \(P_{i,j}\) lies within 0.01 of a half-integer \(k + \tfrac{1}{2}\), both \(k\)
+  and \(k + 1\) are accepted, because rounding there depends on float error. Plain float32
+  arithmetic computes \(P\) to within about \(2 \times 10^{-3}\), well inside this band.
+  Truncating instead of rounding is not accepted, and neither is rounding \(Y\) to an integer
+  before resizing.
+</p>
+<p>
+  The pipeline follows Mnih et al. (2015), who take the max of each color channel over the two
+  frames and then extract the luminance. Implementations differ in two places. Gymnasium's
+  <code>AtariPreprocessing</code> takes the max of two grayscale screens, which is not the same
+  thing. Stable-Baselines3 and Gymnasium resize with OpenCV's area averaging. This challenge fixes
+  the per-channel max and the plain bilinear filter defined above.
+</p>
+
+<h2>Example</h2>
+<p>
+  <code>N</code> = 2 and <code>dones</code> = [0, 1]. Every frame is a single color except frame 0
+  of environment 0, a vertical gray ramp:
+</p>
+<ul>
+  <li><code>frames[0, 0, y, x]</code> = (y, y, y) and <code>frames[0, 1, y, x]</code> = (40, 40, 40)</li>
+  <li><code>frames[1, 0, y, x]</code> = (200, 0, 0) and <code>frames[1, 1, y, x]</code> = (0, 100, 50)</li>
+  <li>The slots of <code>stack[0]</code> are the constant images 1, 2, 3, 4 and those of <code>stack[1]</code> are 5, 6, 7, 8</li>
+</ul>
+<p>
+  Environment 0 has \(Y_{y,x} = \max(y, 40)\). Bilinear interpolation of a ramp returns the ramp
+  at the source coordinate, so row \(i\) of \(F\) is \(\max(40, \operatorname{round}(2.5\,i + 0.75))\)
+  in every column:
+</p>
+<pre>
+row i:  0 ... 15   16   17   18   19   20  ...   82   83
+F:     40 ... 40   41   43   46   48   51  ...  206  208
+</pre>
+<p>
+  <code>stack[0]</code> becomes the constant images 2, 3, 4 followed by \(F\). Environment 1
+  resets. Its max is (200, 100, 50), so \(Y = 59.8 + 58.7 + 5.7 = 124.2\) everywhere and all four
+  slots of <code>stack[1]</code> become the constant image 124.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 2,048</li>
+  <li><code>frames</code> is uint8 <code>[N, 2, 210, 160, 3]</code>, <code>stack</code> is uint8 <code>[N, 4, 84, 84]</code>, <code>dones</code> is uint8 <code>[N]</code> with values 0 or 1; all are contiguous</li>
+  <li>Performance is measured with <code>N</code> = 1,024 (about 200 MB of frames, about 1% of the environments resetting)</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://www.nature.com/articles/nature14236">Human-level control through deep reinforcement learning, Mnih et al. (2015)</a>: the preprocessing is described in the Methods section</li>
+  <li><a href="https://arxiv.org/abs/1709.06009">Revisiting the Arcade Learning Environment: Evaluation Protocols and Open Problems for General Agents, Machado et al. (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1907.08467">Accelerating Reinforcement Learning through GPU Atari Emulation (CuLE), Dalton et al. (2019)</a></li>
+  <li><a href="https://arxiv.org/abs/2206.10558">EnvPool: A Highly Parallel Reinforcement Learning Environment Execution Engine, Weng et al. (2022)</a></li>
+  <li><a href="https://github.com/DLR-RM/stable-baselines3/blob/master/stable_baselines3/common/atari_wrappers.py">Stable-Baselines3 Atari wrappers</a> (<code>MaxAndSkipEnv</code>, <code>WarpFrame</code>) and <a href="https://github.com/Farama-Foundation/Gymnasium/blob/main/gymnasium/wrappers/atari_preprocessing.py">Gymnasium's <code>AtariPreprocessing</code></a></li>
+  <li><a href="https://pytorch.org/docs/stable/generated/torch.nn.functional.interpolate.html"><code>torch.nn.functional.interpolate</code></a>, whose bilinear mode defines step 3</li>
+</ul>

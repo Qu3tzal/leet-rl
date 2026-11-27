@@ -1,0 +1,184 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: the levels are not sequential</summary>
+  <p>
+    Every (path, column) pair contributes one update, \(\pm v_b\) to one node, and the updates of
+    a node simply add up. So the whole backup is a single scatter-add of up to
+    \(B \times D\) entries: nothing forces one pass per tree level. (Selection, the phase before,
+    really is sequential in depth; the backup is not.)
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the collisions</summary>
+  <p>
+    Every path starts at the root, so the root receives all 131,072 updates, and its most visited
+    child about 78% of them. Atomic additions to one address are executed one after the other in
+    the L2 cache, about 1.4 ns each for float32 on an RTX 4090. How long does the root alone take?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: add up before you add</summary>
+  <p>
+    Lanes of a warp that hold the same node can combine their updates first and send a single
+    atomic. <code>__match_any_sync(mask, node)</code> gives every lane the set of lanes holding the
+    same value. Mind the sign: two paths through the same node can have their leaves at depths of
+    different parity.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: keep the warps busy</summary>
+  <p>
+    A warp that walks 48 levels of its 32 paths one after the other spends most of its time
+    waiting on its own latency. The levels are independent: let the warps of a block take
+    different ones.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference walks down the tree one level at a time. Each of the 48 levels finds the
+  simulations that reach it (<code>nonzero</code>, which waits for the GPU), gathers their nodes,
+  computes the signs and runs two <code>index_add_</code>: about fifteen kernel launches and a host
+  synchronization per level. On top of that, <code>index_add_</code> issues one atomic per entry,
+  so the root's 131,072 float64 updates are serialized on a single address.
+</p>
+<p>
+  The floor has two parts. <strong>Bytes:</strong> the paths are 25.2 MB and the leaf values
+  0.5 MB. The 3.1 million valid entries touch 754,000 distinct nodes spread over 2 million slots,
+  which is nearly every 32-byte sector of the two 8 MB statistics arrays: 16 MB read and 16 MB
+  written. About 58 MB in all, or <strong>0.06 ms</strong> at ~1,000 GB/s.
+  <strong>Atomics:</strong> the L2 cache executes about 60 billion scattered atomics per second
+  (3 million random <code>atomicAdd</code>s take 0.05 ms), but only about 0.7 billion per second on
+  any single address. Without aggregation, the 2 &times; 3.1 million atomics cost ~0.1 ms, and the
+  root's 131,072 serialized value updates alone take <strong>0.18 ms</strong>: that, not the
+  bytes, is the critical path of a naive kernel. One atomic per distinct node and array (2 &times;
+  754,000) would take 0.025 ms; aggregating within warps leaves 2 &times; 2.35 million, about
+  <strong>0.08 ms</strong>.
+</p>
+
+<h2>Approach</h2>
+<h3>1. One scatter for the whole batch (PyTorch)</h3>
+<p>
+  Compute the leaf column of every path, the sign of every entry (\(+1\) where \(L_b - k\) is even)
+  and scatter all \(B \times D\) updates at once with one accumulating
+  <code>index_put_</code> per array. In eager mode (with one <code>index_add_</code> per array)
+  that takes about 1.1 ms. Wrapped in <code>torch.compile</code>, the leaf columns, the masks, the
+  signs and both scatters become a single kernel with relaxed atomics: about 0.5 ms,
+  10&ndash;12&times; faster than the reference. The padding entries need care. Dropping them with a boolean mask costs a host
+  synchronization and a compaction pass (0.78 ms in all), and clamping them to node 0 would pile
+  3.2 million more updates onto the hottest address of all. The solution adds 0 to each path's
+  own leaf instead, an address almost nothing else touches.
+</p>
+<p>
+  This is as far as pure PyTorch goes: one atomic per entry, so the kernel is bound by the hot
+  nodes at the top of the tree. Pre-aggregating with tensor operations (sorting the nodes of each
+  group of 32 paths, then a segmented sum) costs more than it saves: 0.95 ms compiled.
+</p>
+
+<h3>2. A kernel, and why atomics alone are not enough</h3>
+<p>
+  The simplest kernel (a CUDA kernel timed for comparison, not one of the solution files) gives
+  each thread one path, finds its leaf and walks back to the root, flipping the sign at every
+  level, exactly like the AlphaZero pseudocode. It measured 0.32&ndash;0.37 ms:
+  faster than PyTorch, since no padding entry is ever touched, but the root's 131,072
+  serialized atomics put a hard 0.18 ms floor under it. The fix is to add up the updates of the
+  same node before they reach memory.
+</p>
+
+<h3>3. Warp aggregation, warps across levels (CUDA)</h3>
+<p>
+  The CUDA solution gives a block 32 paths, one per lane. It copies their rows into shared memory
+  with coalesced loads (an odd row stride keeps a column conflict-free), finds each leaf by binary
+  search (the padding is a suffix), and lets its 8 warps take levels
+  \(w, w + 8, w + 16, \dots\) In each level, <code>__match_any_sync</code> groups the lanes on the
+  same node, the lowest lane of each group collects its peers' signed updates with shuffles (a
+  plain butterfly when all 32 lanes are on one node, as at the root), and issues the two atomics,
+  with <code>__popc(peers)</code> visits. The root now receives 4,096 atomics instead of 131,072.
+</p>
+<p>
+  Splitting the levels between warps matters too. With one warp walking all 48 levels of its
+  paths, the same aggregation took 0.16 ms: each level is a dependent chain (shared-memory load,
+  match, shuffles) that a few resident warps cannot hide. With 8 warps on different levels the
+  solution takes 0.13 ms. Timed with CUDA events, its kernel takes 0.11 ms, and only 0.03 ms
+  with the atomics removed (a wrong kernel, kept only to measure), close to the time it takes to
+  read the paths. What remains is the L2's atomic throughput: 2
+  &times; 2.35 million scattered atomics. Aggregating over a whole block instead of a warp would
+  only cut that to 2 &times; 2.08 million (128 paths) or 2 &times; 1.68 million (1,024 paths):
+  in a batch in random order, the paths that share a deep node are rarely neighbors.
+</p>
+
+<h3>4. The scatter idiom (JAX)</h3>
+<p>
+  In JAX the whole backup is one idiomatic scatter,
+  <code>value_sums.at[nodes].add(updates, mode="drop")</code>. The padding goes to index <code>M</code>, which is out of bounds and dropped (a
+  <code>-1</code> would wrap around to node <code>M</code> &minus; 1). XLA implements a scatter
+  with repeated indices with one atomic per update: 0.57&ndash;0.69 ms, contention-bound like the PyTorch
+  solution.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 shared with other work. Each
+  range spans several runs; the reference, which waits on the host at every level, varies the
+  most, and the speedups (each against the reference of the same run) move with it.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (one level at a time, float64)</td><td>5.1&ndash;6.6 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch eager, one <code>index_add_</code> per array (not a solution file; for comparison)</td><td>1.0&ndash;1.2 ms</td><td>4&ndash;7&times;</td></tr>
+    <tr><td>JAX: <code>.at[].add</code> scatter</td><td>0.57&ndash;0.69 ms</td><td>9&ndash;10&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused scatter kernel</td><td>0.50&ndash;0.55 ms</td><td>10&ndash;12&times;</td></tr>
+    <tr><td>CUDA, one atomic per entry (not a solution file; for comparison)</td><td>0.32&ndash;0.37 ms</td><td>14&ndash;21&times;</td></tr>
+    <tr><td>CUDA: warp aggregation, warps across levels</td><td>0.12&ndash;0.13 ms</td><td>41&ndash;50&times;</td></tr>
+    <tr><td>Floor, atomics after warp aggregation (2 &times; 2.35 M at ~60 G/s)</td><td>0.08 ms</td><td></td></tr>
+    <tr><td>Floor, bytes (58 MB at ~1,000 GB/s)</td><td>0.06 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The sign.</strong> It is set by the distance to the <em>leaf</em>, \(L_b - k\): not by
+    the depth \(k\) (that would treat the leaf value as the root player's), and not by the distance
+    to the end of the padded row, \(D - 1 - k\). The AlphaZero pseudocode gets the same effect by
+    comparing each node's player with the leaf's. The tests mix every path length, including
+    full rows, to catch all three.
+  </li>
+  <li>
+    <strong>Repeated indices.</strong> <code>value_sums[nodes] += updates</code> (in PyTorch or
+    NumPy) keeps only one update per repeated index: the root would get one visit per batch. Use
+    <code>index_add_</code>, <code>index_put_(..., accumulate=True)</code>, <code>np.add.at</code>
+    or <code>.at[].add</code>.
+  </li>
+  <li>
+    <strong>The padding.</strong> <code>-1</code> is a valid index in Python, NumPy, PyTorch and JAX:
+    it silently updates node <code>M</code> &minus; 1. Clamping it to 0 updates the root instead. A
+    test keeps node <code>M</code> &minus; 1 off every path to catch the first. And the leaf is not
+    "the column before the first <code>-1</code>": a full-length row has none.
+  </li>
+  <li>
+    <strong>Signs inside a group.</strong> Lanes on the same node can belong to paths whose leaves
+    are at depths of different parity. Pre-aggregate the <em>signed</em> updates (or
+    \((-1)^{L_b} v_b\), then apply \((-1)^k\)); summing the raw leaf values and applying the
+    leader's sign is wrong. The group adds <code>__popc(peers)</code> visits, not one.
+  </li>
+  <li>
+    <strong>Statistics are accumulated.</strong> <code>visit_counts</code> and
+    <code>value_sums</code> already hold earlier simulations: add to them, never overwrite.
+  </li>
+  <li>
+    <strong>Determinism.</strong> With atomics the summation order changes from run to run, and
+    with real (unquantized) values so do the last bits of the result. The tests quantize the values
+    so that every order is exact. A search that must be bit-reproducible needs a deterministic
+    reduction, such as sorting the updates by node and summing each segment in order, and pays for it.
+  </li>
+  <li>
+    <strong>Atomic flavors.</strong> In CUDA, an <code>atomicAdd</code> whose result is unused
+    compiles to a fire-and-forget <code>RED</code>. It is also relaxed, which is all a scatter
+    needs: an atomic with acquire-release ordering doubles as a memory fence and is slower. nvcc
+    aggregates an integer <code>atomicAdd</code> within a warp by itself when the address is
+    provably the same for every lane (a kernel argument, say), but never a float one, and it cannot
+    know that data-dependent addresses collide: that is what <code>__match_any_sync</code> is for.
+  </li>
+</ul>

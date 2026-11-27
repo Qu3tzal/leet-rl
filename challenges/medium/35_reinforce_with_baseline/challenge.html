@@ -1,0 +1,122 @@
+<p>
+  Compute the REINFORCE-with-baseline losses for a batch of complete episodes. REINFORCE raises the
+  log-probability of every action taken in proportion to the return that followed it. Subtracting a
+  learned baseline \(V(s_t)\) from that return keeps the gradient unbiased but cuts its variance:
+  the policy does more of what turned out better than expected and less of what turned out worse.
+  This is the step between plain REINFORCE and the methods built on it: reuse old samples with
+  importance weights and constrain or clip them, and you get TRPO and PPO; use the learned value
+  function to bootstrap the return itself (\(r_t + \gamma V(s_{t+1})\) instead of waiting for the
+  end of the episode), so that the baseline becomes a critic, and you get actor-critic. In the
+  training loop, this computation runs once per batch, after the policy has played <code>N</code> episodes to the
+  end: rewards-to-go, advantages against the critic, batch normalization of the advantages, then
+  the actor and critic losses that autograd differentiates. The episodes are stored
+  <em>batch-major</em>, as in most policy-gradient code: row <code>n</code> holds episode
+  <code>n</code>, padded to a common length <code>T</code>.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(rewards, values, log_probs, lengths, returns, policy_loss, value_loss, gamma, eps, N, T)</code> with the signature unchanged</li>
+  <li>Write the returns-to-go into <code>returns</code> (shape <code>[N, T]</code>), and the two losses into the one-element tensors <code>policy_loss</code> and <code>value_loss</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>rewards[n, t]</code>, <code>values[n, t]</code> (the baseline \(V(s_t)\)) and
+  <code>log_probs[n, t]</code> (\(\log \pi(a_t \mid s_t)\) of the action taken) describe step
+  <code>t</code> of episode <code>n</code>, for \(0 \le t \lt L_n\) with \(L_n\) =
+  <code>lengths[n]</code>. Entries with \(t \ge L_n\) are padding: they hold arbitrary finite
+  values, possibly huge (up to about \(10^{30}\)), and must not influence any output. Select them
+  away (masked loads, <code>where</code>) rather than multiplying by a 0/1 mask: the square or the
+  product of two such values overflows to \(\infty\), and \(\infty \cdot 0\) is NaN.
+</p>
+<p>
+  Every episode is complete (its last step is terminal), so nothing is bootstrapped. The
+  return-to-go of step \(t \lt L_n\) is
+</p>
+
+\[
+G_{n,t} = \sum_{k=t}^{L_n - 1} \gamma^{\,k-t} \, r_{n,k}
+\qquad \text{i.e.} \qquad
+G_{n,t} = r_{n,t} + \gamma \, G_{n,t+1}, \quad G_{n,L_n} = 0
+\]
+
+<p>
+  with \(\gamma^0 = 1\) (for \(\gamma = 0\), \(G_{n,t} = r_{n,t}\)). <code>returns[n, t]</code> is
+  \(G_{n,t}\) for \(t \lt L_n\) and exactly 0 in the padding. With \(K = \sum_n L_n\) valid steps
+  and every sum below running over all of them, \((n, t)\) with \(t \lt L_n\):
+</p>
+
+\[
+A_{n,t} = G_{n,t} - V_{n,t}, \qquad
+\mu = \frac{1}{K} \sum A_{n,t}, \qquad
+\sigma = \sqrt{\frac{1}{K} \sum \left(A_{n,t} - \mu\right)^2}, \qquad
+\hat{A}_{n,t} = \frac{A_{n,t} - \mu}{\sigma + \varepsilon}
+\]
+
+\[
+\text{policy_loss} = -\frac{1}{K} \sum \log \pi(a_{n,t} \mid s_{n,t}) \, \hat{A}_{n,t},
+\qquad
+\text{value_loss} = \frac{1}{K} \sum \left(G_{n,t} - V_{n,t}\right)^2
+\]
+
+<ul>
+  <li>The normalization is over the <strong>whole batch</strong> (one \(\mu\) and one \(\sigma\)), not per episode, and \(\sigma\) is the <strong>population</strong> standard deviation (divide by \(K\), not \(K - 1\)). \(\varepsilon\) is added to \(\sigma\), outside the square root. When all advantages are equal, \(\sigma = 0\) and \(\hat{A} = 0\).</li>
+  <li>Both losses are means over the \(K\) steps, so long episodes weigh more than short ones. The value loss uses the raw advantages \(A\), without a factor \(\tfrac{1}{2}\).</li>
+  <li>\(\hat{A}\) is a constant: in training, the actor's gradient flows only through \(\log \pi\), and the critic learns from <code>value_loss</code>. This challenge computes the two loss values.</li>
+  <li>There is no \(\gamma^t\) factor on the policy term. Sutton and Barto's pseudocode scales the update of step \(t\) by \(\gamma^t\); deep RL implementations drop it, and so does this challenge.</li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>N</code> = 2, <code>T</code> = 5, <code>lengths</code> = [3, 5], <code>gamma</code> =
+  0.5 and <code>eps</code> = 1e-8 (the padding of episode 0 holds 100):
+</p>
+
+\[
+\text{rewards} = \begin{bmatrix} 1 & 0 & 2 & 100 & 100 \\ 0 & 1 & 0 & 1 & 2 \end{bmatrix}, \quad
+\text{values} = \begin{bmatrix} -1 & 1.5 & 2.5 & 100 & 100 \\ 0.25 & 1 & -0.5 & 2.5 & 1.5 \end{bmatrix}
+\]
+
+\[
+\text{log_probs} = \begin{bmatrix} -1 & -0.5 & -2 & 100 & 100 \\ -0.25 & -1 & -0.5 & -1.5 & -0.75 \end{bmatrix}
+\]
+
+<p>Output:</p>
+
+\[
+\text{returns} = \begin{bmatrix} 1.5 & 1 & 2 & 0 & 0 \\ 0.75 & 1.5 & 1 & 2 & 2 \end{bmatrix}
+\]
+
+<pre>
+policy_loss = [-0.1875]
+value_loss  = [1.25]
+</pre>
+
+<p>
+  The \(K = 8\) advantages are \(A = (2.5, -0.5, -0.5 \mid 0.5, 0.5, 1.5, -0.5, 0.5)\), so
+  \(\mu = 0.5\), \(\sigma = 1\) and \(\hat{A} = (2, -1, -1 \mid 0, 0, 1, -1, 0)\) (divided by
+  \(1 + 10^{-8}\)). Then \(\sum \log\pi \, \hat{A} = -2 + 0.5 + 2 - 0.5 + 1.5 = 1.5\), giving
+  <code>policy_loss</code> = \(-1.5 / (8 (1 + 10^{-8})) \approx -0.187499998\), which is \(-0.1875\)
+  in float32, and
+  <code>value_loss</code> = \(\sum A^2 / 8 = 10 / 8\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 65,536, 1 &le; <code>T</code> &le; 4,096 and <code>N</code> &times; <code>T</code> &le; 33,554,432</li>
+  <li>1 &le; <code>lengths[n]</code> &le; <code>T</code></li>
+  <li>0 &le; <code>gamma</code> &le; 1, and <code>gamma</code> &le; 0.99 unless <code>T</code> &le; 256; 1e-8 &le; <code>eps</code> &le; 1</li>
+  <li>On valid steps: |<code>rewards</code>| &le; 10, |<code>values</code>| &le; 1,000 and &minus;50 &le; <code>log_probs</code> &le; 0. The padding holds arbitrary finite values.</li>
+  <li><code>rewards</code>, <code>values</code> and <code>log_probs</code> are float32; <code>lengths</code> is int32</li>
+  <li>Performance is measured with <code>N</code> = 16,384, <code>T</code> = 1,000, <code>gamma</code> = 0.99, <code>eps</code> = 1e-8 and <code>lengths</code> uniform in [1, 1,000]</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://link.springer.com/article/10.1007/BF00992696">Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning, Williams (1992)</a></li>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton and Barto (2018)</a>, sections 13.3 (REINFORCE) and 13.4 (REINFORCE with Baseline)</li>
+  <li><a href="https://www.jmlr.org/papers/v5/greensmith04a.html">Variance Reduction Techniques for Gradient Estimates in Reinforcement Learning, Greensmith, Bartlett and Baxter (2004)</a></li>
+  <li><a href="https://spinningup.openai.com/en/latest/algorithms/vpg.html">OpenAI Spinning Up: Vanilla Policy Gradient</a>, documentation and implementation: rewards-to-go, batch-normalized advantages and the same two losses (with GAE-\(\lambda\) advantages; \(\lambda = 1\) gives the ones above)</li>
+</ul>

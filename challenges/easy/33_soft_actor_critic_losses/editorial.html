@@ -1,0 +1,243 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: count the bytes</summary>
+  <p>
+    Every input is needed exactly once, and <code>targets</code> is the only vector output: the
+    losses are three numbers. How many bytes must the performance test move at the very least, and
+    how many does a chain of separate tensor operations move, each one writing its intermediate
+    result to memory and reading it back?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: four means, three sums</summary>
+  <p>
+    \(\alpha\) is a single number, so
+    \(\overline{\alpha \log\pi - \min Q} = \alpha \, \overline{\log\pi} - \overline{\min Q}\), and the
+    temperature loss needs the same \(\overline{\log\pi}\). The two critic errors share their target.
+    One pass that accumulates three sums is therefore enough, and \(y_i\) can be used for the critic
+    loss while it is still in a register, instead of being read back from memory.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: finishing a reduction across blocks</summary>
+  <p>
+    Each block can reduce its three sums together, a <em>multi-output</em> block reduction. To
+    combine the blocks, either launch a second tiny kernel over the per-block partial sums, or let
+    the last block to finish do it (an atomic counter tells it that it is last), which makes the
+    whole computation a single launch.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: real minibatches are small</summary>
+  <p>
+    SAC trains on minibatches of 256 to 1,024 transitions. At that size the data is a few
+    kilobytes. Where does the time go then, and how many kernel launches can you afford?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written out plainly in float64. It first converts ten inputs to
+  float64, and each conversion reads 4 bytes and writes 8 per transition. Then it runs about twenty
+  separate elementwise operations and reductions, each reading and writing whole float64 vectors.
+  That adds up to about 490 bytes per transition, or 2.1 GB for the performance test, some of it
+  served from the 72 MB L2 cache, because each float64 vector (34 MB) is reused by the next
+  operation. The profiler shows 43 kernels and about 1.5 ms of GPU time.
+</p>
+<p>
+  The work itself is one pass. Per transition, nine float32 inputs (36 bytes) and
+  <code>dones</code> (1 byte) are read, and one target (4 bytes) is written: 41 bytes, or
+  <strong>172 MB</strong> for <code>B</code> = 4,194,304. At the RTX 4090's ~1,000 GB/s, that is a
+  <strong>0.17 ms</strong> floor. The arithmetic is about 15 flops per transition, nothing for an
+  80 TFLOP/s GPU, so the problem is purely memory-bound.
+</p>
+<p>
+  Unlike a Python loop over time steps, the reference is already made of large vectorized
+  operations that each run near full bandwidth. Its only excess is bytes: about 12&times; more
+  than needed, partly absorbed by the L2 cache. So the large-batch speedup is capped near
+  1.5 / 0.17 &asymp; 9&times;, and the best solutions reach 7&ndash;8&times;. Small batches are the
+  opposite case. At <code>B</code> = 256 the floor is 10.5 KB, about 10 ns of bandwidth, yet the
+  reference takes ~140 &micro;s, nearly all of it spent launching its ~40 kernels. In that regime, the number of launches is what matters.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, and let the compiler fuse (PyTorch)</h3>
+<p>
+  Switching to float32 and to fused eager operations is the first step:
+  <code>torch.minimum</code>, <code>addcmul</code> with <code>out=targets</code>,
+  <code>torch.dot(d, d)</code> for the sums of squares, and <code>alpha</code> kept on the GPU as a
+  one-element tensor (<code>log_alpha.exp().item()</code> would make the CPU wait for the GPU). That
+  gives about two dozen kernels and 0.30 ms of GPU time, about 5&times; less than the reference, but every
+  intermediate still makes a round trip through memory.
+</p>
+<p>
+  <code>solution.pytorch.py</code> writes the math once and wraps it in <code>torch.compile</code>.
+  Inductor generates one reduction kernel that reads the seven input vectors of the target and
+  the critic loss, stores \(y\) straight into <code>targets</code>, and sums the squared critic
+  errors in the same pass, plus one kernel for each of the two actor-side sums and a few tiny
+  kernels that combine partial sums. Each input is read exactly once, so the GPU time is
+  0.17&ndash;0.19 ms, within 10% of the floor.
+</p>
+<p>
+  The file compiles with <code>dynamic=False</code>, one specialized version per batch size.
+  Dynamo also specializes the Python floats <code>gamma</code> and <code>target_entropy</code>:
+  their values become constants in the kernels, and a new value means a new compile. A training
+  run has a single minibatch size, discount and entropy target, so it pays for that once. (The
+  tests use 17 combinations of the three, hence the raised <code>recompile_limit</code>; past the
+  default limit of 8, Dynamo silently falls back to eager.) With the default dynamic shapes, the
+  second batch size seen turns the batch into a symbolic dimension, and Inductor picks its
+  reduction strategy from the sizes it has seen. After the functional tests (about 1,000 transitions), it emits single-block
+  reductions: one block loops over all 4 million transitions, which takes 3.9 ms instead of
+  0.19 ms.
+</p>
+
+<h3>2. One pass, three sums, one launch at any size (CUDA)</h3>
+<p>
+  <code>solution.cu</code> launches a persistent grid, just enough blocks to fill the GPU once (768
+  on the 4090: 128 SMs &times; 6 resident blocks). Each thread walks a grid-stride slice of the
+  batch, so consecutive threads read consecutive addresses of all ten streams, with ten independent
+  loads in flight per iteration. Each input is loaded once: the thread computes \(y\) and stores it
+  to <code>targets</code>, and while \(y\) is still in a register it computes both squared critic
+  errors. It keeps three running sums: the squared errors, \(\min(Q_1, Q_2)\) at the policy's
+  action, and \(\log\pi\). A warp-shuffle tree, then shared memory, reduces the three sums of each
+  block together, a multi-output block reduction.
+</p>
+<p>
+  Combining the blocks could take a second tiny kernel over the per-block partial sums, as the code
+  Inductor generates in step 1 does. <code>solution.cu</code> uses the "last block finishes"
+  pattern instead. Each block stores its three partials in its own slot, calls
+  <code>__threadfence()</code> so they are visible GPU-wide, and increments a counter with
+  <code>atomicAdd</code>. The block that brings the counter to <code>gridDim.x</code> fences again,
+  reads every partial from L2 (<code>__ldcg</code>), reduces them in a fixed order, writes the three
+  losses, and resets the counter for the next launch. The only atomic is on that integer counter,
+  so the losses do not depend on which block finishes first: the result is deterministic. The
+  update is one launch at every batch size: 0.19 ms of GPU time at <code>B</code> = 4,194,304, and
+  a single block that runs in ~3 &micro;s at <code>B</code> = 256.
+</p>
+
+<h3>3. The small-batch regime: one kernel, then CUDA graphs</h3>
+<p>
+  The performance test is large so that the bandwidth story is measurable, but SAC actually runs
+  at <code>B</code> = 256. The table below uses the runner's method (synchronize, call,
+  synchronize; median of 300 calls, measured on an RTX 4090). The second column replays one call
+  captured in a CUDA graph (<code>torch.cuda.CUDAGraph</code>), which removes the CPU cost of
+  launching:
+</p>
+<table>
+  <thead><tr><th>B = 256</th><th>Per call</th><th>CUDA-graph replay</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (~40 kernels)</td><td>137 &micro;s</td><td>51 &micro;s</td></tr>
+    <tr><td>PyTorch eager, float32 (~two dozen kernels)</td><td>78 &micro;s</td><td>26 &micro;s</td></tr>
+    <tr><td>PyTorch, <code>torch.compile</code> (3 kernels)</td><td>29 &micro;s</td><td></td></tr>
+    <tr><td>CUDA, one launch</td><td>9.3 &micro;s</td><td>3.8 &micro;s</td></tr>
+  </tbody>
+</table>
+<p>
+  Two lessons follow. First, at this size kernel count is everything: the fused kernel does the
+  same work as the reference's 40 kernels in one. Second, CUDA graphs remove the CPU-side launch
+  cost but not the GPU-side cost of running many tiny kernels back to back: a graph of the
+  reference still takes 51 &micro;s. Fusion and graphs compound. In a real SAC step, these losses
+  sit beside a dozen small MLP forward and backward passes and three optimizer steps, hundreds of
+  launches in all. So capture the whole update in a graph (<code>torch.cuda.graphs</code>, or
+  <code>torch.compile(mode="reduce-overhead")</code>), and fuse what you can so the graph has few
+  nodes. <a href="https://github.com/pytorch-labs/LeanRL">LeanRL</a>, a fork of CleanRL, applies
+  <code>torch.compile</code> and CUDA graphs to its SAC script.
+</p>
+
+<h3>4. Let XLA fuse (JAX)</h3>
+<p>
+  <code>solution.jax.py</code> is the math in plain <code>jnp</code> under <code>jit</code>. XLA
+  fuses the elementwise chain into one loop fusion that writes <code>targets</code>, then reads
+  <code>targets</code> back in separate reduction fusions. That comes to about 1.2&times; the floor
+  in bytes, and 0.21 ms of GPU time. <code>gamma</code> and <code>target_entropy</code> are traced arguments, so
+  new values do not recompile.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test (<code>B</code> = 4,194,304) as timed by
+  <code>scripts/validate.py</code>, typical values from several runs, measured on an RTX 4090:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, 43 kernels)</td><td>1.51 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: XLA fusions</td><td>0.38 ms</td><td>4.0&times;</td></tr>
+    <tr><td>CUDA: one launch, last block finishes</td><td>0.21 ms</td><td>7.2&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, each input read once</td><td>0.19 ms</td><td>7.9&times;</td></tr>
+    <tr><td>Bandwidth floor (172 MB at ~1,000 GB/s)</td><td>0.17 ms</td><td>9&times;</td></tr>
+  </tbody>
+</table>
+<p>
+  On the GPU, the CUDA kernel and the <code>torch.compile</code> kernels both run within ~10% of
+  the floor (0.17&ndash;0.19 ms of kernel time), so at this size their order is within the noise.
+  The rest of each measured time is CPU work that the GPU cannot hide: about 5 &micro;s to launch
+  the CUDA kernel, a few tens of &micro;s for <code>torch.compile</code>'s guards (its later
+  launches overlap the first kernel), and about 0.17 ms for JAX's dispatch of an eleven-argument
+  jitted function. The GPU is shared with other jobs, and runs that overlapped a busy neighbor
+  measured up to 1 ms for the same code, so expect some spread. The small-batch table above is
+  where that per-call overhead is everything, and it is the regime SAC actually trains in.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The mask covers the entropy term too.</strong> Writing
+    \(r + \gamma(1-d)\min \bar Q - \alpha \log\pi\), or masking \(\min \bar Q\) but not the entropy
+    term, still bootstraps an entropy bonus from a state that does not exist. The target of a
+    terminal transition is exactly \(r\). A test with one terminal transition and a large next
+    value and bonus catches both.
+  </li>
+  <li>
+    <strong>Mask the bootstrap, not the loss.</strong> Terminal transitions are perfectly good
+    training data. Dropping them from the critic loss (or averaging over non-terminal transitions
+    only) is a different algorithm. A test where every transition is terminal catches it.
+  </li>
+  <li>
+    <strong>Min, not max or mean, and per transition.</strong> The pessimistic minimum is the whole
+    point of the twin critics. A test where the critics disagree by &plusmn;5 in alternating rows
+    catches max, mean, or a single critic, in both the targets and the actor loss.
+  </li>
+  <li>
+    <strong>Signs and the temperature.</strong> The target <em>subtracts</em>
+    \(\alpha \log\pi\) (it adds the entropy), and the actor <em>minimizes</em>
+    \(\alpha\log\pi - \min Q\). The temperature is \(e^{\texttt{log_alpha}}\), never
+    <code>log_alpha</code> itself, and \(\log\pi\) can be positive. The tests use
+    <code>log_alpha</code> from &minus;10 to 3 and log-probabilities of both signs.
+  </li>
+  <li>
+    <strong>Conventions that change the loss values.</strong> CleanRL and SB3 differ by a
+    \(\tfrac12\) on the critic loss and by \(\alpha\) versus <code>log_alpha</code> in the
+    temperature loss. Under Adam, a constant factor on a loss barely matters, but the values differ,
+    so implement the convention stated.
+  </li>
+  <li>
+    <strong>Fusing the squared error the wrong way.</strong> To get the critic loss in one pass,
+    it is tempting to expand \((Q - y)^2 = Q^2 - 2Qy + y^2\) and accumulate three sums. Late in
+    training, Q-values near 95 and TD errors near 0.05 make each of those terms about 9,000,
+    while the loss is about 0.002. Float32 keeps numbers near 9,000 only to the nearest ~0.001,
+    so the expanded form misses by about the size of the loss, and can even come out negative.
+    Compute \(d = Q - y\) first (\(y\) is in a register anyway) and accumulate \(d^2\). A test
+    with converged critics catches the expansion. Accumulation order matters too: one float
+    <code>atomicAdd</code> per transition into a single address makes the running sum of squared
+    errors reach tens of millions, where float32 rounds every new term (a few tens) to a multiple of 4,
+    and at <code>B</code> = 1,000,003 the critic loss is already off by more than the tolerance.
+    Reduce within warps and blocks first, so that each atomic (or partial sum) adds a whole
+    block's worth.
+  </li>
+  <li>
+    <strong>Detach in a real update.</strong> Values do not show it, but computing \(y\) with
+    gradients enabled pushes the critic's gradient into the target networks and the policy, a
+    non-detached \(\alpha\) in the actor loss trains the temperature with the actor's objective, and a
+    non-detached \(\log\pi\) in the temperature loss trains the policy to fit the entropy target.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> <code>alpha.item()</code> is a host sync: the CPU waits for
+    the GPU, and nothing else can be queued in the meantime. <code>torch.compile</code> with dynamic
+    shapes can keep a reduction strategy tuned for small batches, 20&times; too slow for large ones,
+    so compile for the batch size you train with. Separate <code>mean()</code> calls
+    re-read memory. Float <code>atomicAdd</code> across blocks works, but the result changes from run
+    to run. And a "last block finishes" counter that is never reset works once: on later launches
+    no block sees the count it expects, and the losses are never written.
+  </li>
+</ul>

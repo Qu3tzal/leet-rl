@@ -1,0 +1,223 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what is actually big?</summary>
+  <p>
+    The inputs of the performance test are 144 MB and the outputs 32 KB, but the logits in between
+    are 4,096 &times; 32,768 floats: 512 MB. Both outputs are reductions over the vocabulary.
+    Can you reduce each row of logits as it is produced, instead of storing it first?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: an online softmax that also yields the entropy</summary>
+  <p>
+    Keep, per token, a running max \(m\), \(s = \sum e^{z - m}\) and
+    \(u = \sum (z - m)\, e^{z - m}\). Then \(\log Z = m + \log s\) and the entropy is
+    \(\log s - u/s\). When a new block of logits raises the max to \(m'\), every old term of
+    \(s\) is multiplied by \(\alpha = e^{m - m'}\), and every old \((z - m)\) shifts by
+    \(m - m'\): work out the update of \(u\).
+  </p>
+</details>
+<details>
+  <summary>Hint 3: it is a GEMM with an unusual epilogue</summary>
+  <p>
+    \(2NHV\) = 550 GFLOP dwarfs everything else, so this is a tensor-core GEMM: tile it like
+    one (a tile of tokens &times; a tile of vocabulary, looping over \(H\)), with bf16 operands and
+    float32 accumulators. The only change is the epilogue: instead of storing the finished
+    128 &times; 128 tile of logits, fold it into the running statistics of its 128 rows, exactly
+    as FlashAttention does with attention scores.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: enough work for every SM</summary>
+  <p>
+    4,096 tokens make only 32 tiles of 128 tokens, for a GPU with 128 SMs. Also split the
+    vocabulary between thread blocks, and merge the per-split statistics of each token at the end
+    with the same rescaling rule.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is written for clarity. It upcasts the weight to float32 and runs a true float32
+  GEMM (the runner disables TF32), which cannot use the bf16 tensor cores: about 45&ndash;50
+  TFLOP/s, 11&ndash;13 ms. Then it runs the softmax in float64 on 134 million logits, in chunks:
+  each pass over a chunk moves 8 bytes per logit, and the RTX 4090 computes float64 at 1/64 of
+  its float32 rate. That costs another ~20 ms, for 33 ms in all.
+</p>
+<p>
+  The floor is set by the matmul. The performance test is \(2NHV\) = 550 GFLOP of bf16
+  products, against only 144 MB of input (0.14 ms at ~1,000 GB/s), so it is compute-bound by an
+  order of magnitude. The RTX 4090's bf16 tensor cores peak at roughly 330 TFLOP/s (dense, at
+  boost clock), a <strong>1.7 ms</strong> floor. NVIDIA's datasheet lists half that rate for
+  float32 accumulation on GeForce cards, but a loop of bare <code>mma.sync</code> bf16
+  instructions with float32 accumulators measures 341 TFLOP/s on this card (at 2.6 GHz, about
+  1,024 FLOP per clock per SM), so float32 accumulation runs at full rate here. In practice,
+  cuBLAS does the bare bf16 GEMM (writing float32 logits) in 2.75&ndash;2.8 ms on this shape,
+  about 200 TFLOP/s, and the fused CUDA kernel below sustains about 270 TFLOP/s. Writing the
+  logits out and reading them back costs at least another 1 GB of traffic (1 ms), and 512 MB of
+  memory that a fused kernel never needs.
+</p>
+
+<h2>Approach</h2>
+<h3>1. The right GEMM: bf16 in, float32 out (PyTorch)</h3>
+<p>
+  <code>hidden @ weight.T</code> on bf16 tensors runs on the tensor cores with float32
+  accumulation, but it rounds the result to bf16, about 0.4% of every logit. That is far too
+  coarse for log-probabilities (see Pitfalls). Ask for a float32 result instead:
+  <code>torch.mm(..., out_dtype=torch.float32)</code>, or <code>torch.addmm</code> with
+  <code>beta=0, alpha=1/temperature</code>, which also applies the temperature in the GEMM
+  epilogue at no cost. That alone is 4&times; faster than the float32 GEMM of the reference.
+</p>
+
+<h3>2. Chunk the tokens and fuse the epilogue (PyTorch)</h3>
+<p>
+  <code>solution.pytorch.py</code> processes the tokens in chunks so that only a 128 MB slice of
+  the logits exists at a time, reusing one buffer. This is what Liger Kernel's fused linear
+  cross-entropy does. The softmax statistics are a small function compiled with
+  <code>torch.compile</code>: Inductor fuses the max, the two sums and the gather into one
+  reduction kernel per chunk. Its first loop over a row finds the max and its second computes
+  the sums, and by then the row is still in L2, so the kernel costs little more than one pass
+  over DRAM (0.16 ms per 128 MB chunk, against 0.13 ms for a bare <code>z.sum(1)</code>),
+  instead of the half dozen passes of an eager <code>logsumexp</code> + <code>softmax</code> +
+  product + sum. Compile it with
+  <code>dynamic=False</code>: the dynamic-shape kernel Inductor switches to after a shape change
+  is about 9&times; slower here. The price is a specialization per chunk shape, hence the
+  raised recompile limit.
+</p>
+
+<h3>3. Scan over the vocabulary (JAX)</h3>
+<p>
+  <code>solution.jax.py</code> lifts the online softmax to the XLA level:
+  <code>lax.scan</code> over vocabulary chunks of 4,096 columns, carrying \((m, s, u)\) per token.
+  Each step is one bf16 GEMM with <code>preferred_element_type=float32</code> and one fused
+  reduction, so only an \(N \times 4096\) slice of logits (64 MB) exists at a time. The target
+  logit is a separate per-token dot product with the gathered weight row.
+</p>
+
+<h3>4. One fused kernel: logits never leave the chip (CUDA)</h3>
+<p>
+  <code>solution.cu</code> is the FlashAttention pattern applied to the LM head. Block
+  \((j, k)\) owns the \(j\)-th tile of 128 tokens and the \(k\)-th slice of the vocabulary. For
+  each 128-column vocabulary tile it accumulates the 128 &times; 128 logits in registers, over
+  \(H\) in 32-wide K slices. It then multiplies them by \(1/T\), masks the columns past \(V\) to
+  \(-10^{30}\) (a finite stand-in for \(-\infty\): its exponential is 0, and
+  \(0 \cdot (-10^{30})\) is 0, not NaN), updates \(m, s, u\) with the rescaling rule, and picks
+  the target logit out with a compare-and-select. The tile is then discarded. Each block writes
+  only its three statistics per token (and the target logit, if the token is in its slice). A
+  tiny second kernel, one thread per token, merges the splits with the same rescaling rule. The
+  split count is chosen for about two blocks per SM. Token tiles vary fastest in the grid, so the
+  32 blocks running together on the same vocabulary slice share every weight tile through L2.
+</p>
+<p>
+  Inside a block, <code>cp.async</code> copies 16-byte chunks of both operands into a 3-stage
+  shared-memory ring (zero-filling rows past \(N\) or \(V\) and columns past \(H\)), with an XOR
+  swizzle so that <code>ldmatrix</code> reads are bank-conflict free.
+  <code>mma.sync.m16n8k16</code> bf16 instructions accumulate in float32. The weight's
+  <code>[V, H]</code> layout is exactly the column-major B operand the instruction wants, so no
+  transpose is needed. Each of the 4 warps owns 32 complete rows of the tile. Because the MMA
+  fragment layout is documented (thread \((g, t)\) of a warp holds rows \(g\) and \(g + 8\),
+  columns \(2t, 2t + 1\)), the epilogue runs directly on the accumulator registers: a row's max
+  and sums need two shuffles within a quad of threads, and never touch shared memory. The
+  prefetch runs ahead across vocabulary tiles, so the pipeline never drains. Two blocks per SM
+  (48 KB of shared memory each) let one block's barrier and copies overlap the other's MMAs.
+  With 4 stages and one block per SM, the kernel was at least 30% slower in our measurements.
+</p>
+<p>
+  The epilogue costs almost nothing: per tile it does 16,384 exponentials against
+  \(2 \cdot 128 \cdot 128 \cdot 2048\) = 67 MFLOP of MMA work. The fused kernel is even faster than
+  cuBLAS's bare GEMM, which also has to write its 512 MB of logits.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090. The GPU was shared with
+  other work, and some runs came out up to 50% slower (the reference once took 55 ms), so these
+  are typical values that match standalone benchmarks:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float32 GEMM, float64 softmax)</td><td>33.3 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: token chunks, bf16 GEMM to float32, compiled epilogue</td><td>3.56 ms</td><td>9.3&times;</td></tr>
+    <tr><td>JAX: <code>lax.scan</code> over vocabulary chunks</td><td>3.01 ms</td><td>11&times;</td></tr>
+    <tr><td>CUDA: <code>mma.sync</code> + <code>ldmatrix</code> + <code>cp.async</code>, register epilogue</td><td>2.05 ms</td><td>16.2&times;</td></tr>
+    <tr><td>cuBLAS bf16 GEMM alone, float32 output (not a solution)</td><td>2.75 ms</td><td></td></tr>
+    <tr><td>Tensor-core floor (550 GFLOP at ~330 TFLOP/s)</td><td>1.7 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The speedups are bounded by the GEMM: once the matmul runs on the tensor cores and the
+  softmax costs nothing, there is little left to remove. What the fused CUDA kernel also buys is
+  memory. Its scratch space is a few hundred kilobytes, where materialized float32 logits
+  take \(4NV\) bytes: 512 MB here, 10 GB for 16,384 tokens of a 151,936-entry vocabulary. That
+  saving is what lets RL frameworks run larger micro-batches.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>bf16 logits.</strong> A plain bf16 matmul (or autocast) returns bf16 logits: 8
+    significant bits, so a logit of 20 (where bf16 values are 0.125 apart) is off by up to 0.06,
+    and log-probabilities and
+    entropies by \(10^{-2}\) to 1. In RL that is not cosmetic: the importance ratio
+    \(e^{\log\pi - \log\pi_\text{old}}\) and the KL penalty are differences of log-probabilities,
+    and this kind of noise is a known source of training-inference mismatch. Accumulate and
+    output in float32. For the same reason, do not fold the temperature into the bf16 hidden
+    states: <code>hidden / T</code> rounds to bf16 unless \(T\) is a power of two.
+  </li>
+  <li>
+    <strong>Padding columns are \(-\infty\), not 0.</strong> The last vocabulary tile reads
+    zero-filled weight rows, which produce logits of exactly 0. When the real logits are
+    negative, those phantom zeros dominate the partition function. A functional test with every
+    logit near \(-8\) and \(V\) = 1,000 catches this.
+  </li>
+  <li>
+    <strong>Rescale everything when the max moves.</strong> Both \(s\) and \(u\) must be
+    multiplied by \(e^{m - m'}\), and \(u\) also needs the shift term \((m - m')\,s\). Forgetting
+    either is invisible when the max happens to sit in the first tile. A test whose logits
+    increase along the vocabulary makes almost every tile raise the max. Its vocabulary is
+    large (65,539), because a split-vocabulary kernel given a small \(V\) puts one tile in each
+    split: the in-kernel rescale then never runs, and only the merge is tested. The same rule
+    applies when merging the splits.
+  </li>
+  <li>
+    <strong>NaN from \(0 \times \infty\).</strong> It hides in three places: the first rescale
+    if \(m\) starts at \(-\infty\) (\((-\infty - m') \cdot 0\)), the padding columns
+    (\(-\infty \cdot e^{-\infty}\)), and \(-p \log p\) when a probability underflows to 0 in
+    float32. Start \(m\) at a large finite negative number, mask the padding, and never take the
+    log of a probability: \(\log s - u/s\) needs none. The test with exact integer logits at
+    temperature 0.25 underflows most probabilities.
+  </li>
+  <li>
+    <strong>Subtract the max before exponentiating.</strong> Logits of 100 overflow
+    <code>exp</code> in float32, and logits of &minus;100 underflow the partition function to 0.
+  </li>
+  <li>
+    <strong>The entropy is that of the tempered distribution,</strong> exactly like the
+    log-probabilities. Computing it from the raw logits only agrees when \(T = 1\).
+  </li>
+  <li>
+    <strong>Offset every slice of a chunk loop.</strong> A chunked implementation must slice
+    <code>tokens</code> and both outputs with the same offset as <code>hidden</code>. Tests smaller
+    than one chunk cannot see the mistake, so one functional test has 4,500 tokens: several
+    chunks at any of the usual sizes, plus a partial last one.
+  </li>
+  <li>
+    <strong>Tail masks on every axis.</strong> \(N\), \(V\) and \(H\) all leave partial tiles (in
+    the tests: \(H\) = 200 and \(H\) = 8 against 32-wide K slices). An unmasked K tail silently
+    adds the next row's values into the dot product.
+  </li>
+  <li>
+    <strong>Index arithmetic.</strong> Here \(V \times H \le 2^{27}\), but a real 128k- to
+    256k-entry LM head with \(H\) = 4,096 has 2<sup>29</sup> to 2<sup>30</sup> elements, and
+    anything indexing the \(N \times V\) logits passes 2<sup>31</sup> quickly. Compute row
+    offsets in 64 bits.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> A float32 GEMM (or <code>hidden.float()</code>) forfeits
+    the tensor cores: 4&ndash;5&times; slower. Too few blocks leave SMs idle, so split the
+    vocabulary. Shared memory decides occupancy: 64 KB per block allows only one block per SM.
+    <code>torch.compile</code> with dynamic shapes generates a much slower reduction than with
+    static ones.
+  </li>
+</ul>

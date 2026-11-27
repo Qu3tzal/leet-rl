@@ -1,0 +1,214 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: which numbers do you actually need?</summary>
+  <p>
+    Per transition, the loss uses one element of <code>q</code> (the taken action), one element of
+    <code>q_next_target</code> (the selected action) and the whole row of
+    <code>q_next_online</code> (to find that action). Two of the three <code>[B, A]</code> matrices
+    only need to be indexed, not read.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the passes</summary>
+  <p>
+    Written as tensor operations, the loss is an argmax, two gathers and a dozen elementwise
+    operations, each a separate kernel that reads its inputs from memory and writes its result
+    back. All of it fits in one pass: one thread (or one tile row) per transition, with the argmax,
+    the target, the TD error and the Huber term in registers.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the mean is a reduction across the whole grid</summary>
+  <p>
+    Threads of one block can combine their Huber terms with shuffles and shared memory, but blocks
+    cannot see each other. Either each block writes a partial sum and a second, tiny kernel adds
+    them, or blocks add into <code>loss</code> with atomics. Think about what <code>loss</code>
+    holds before your kernel runs, and whether the atomic version gives the same answer twice.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is already vectorized and already gathers single elements, so it is not slow by
+  much. A profile of one call shows 24 kernels and about 0.40 ms of GPU time:
+</p>
+<ul>
+  <li>
+    <code>argmax</code> over the <code>[B, 18]</code> online rows: 0.18 ms. PyTorch's generic
+    reduction kernel is not tuned for rows of 18 elements and reads the 75.5 MB at only about
+    430 GB/s.
+  </li>
+  <li>The two gathers: 0.05 ms each.</li>
+  <li>
+    About 20 small kernels over the <code>B</code>-element vectors (an int64 copy of the actions,
+    float64 casts, the target, the TD error, the Huber branches, the mean, the copies into the
+    outputs): 0.12 ms together, each a full pass over 4&ndash;8 MB.
+  </li>
+</ul>
+<p>
+  The floor, for the performance test (\(B = 2^{20}\), \(A = 18\)): the online next-state rows must
+  be read in full, \(4BA\) = 75.5 MB. <code>actions</code>, <code>rewards</code>,
+  <code>dones</code> and <code>td_errors</code> add \(13B\) = 13.6 MB. A gathered float costs a
+  whole 32-byte sector, the smallest unit the memory system moves, so the two gathers add about
+  \(2 \times 32B\) = 67 MB (slightly less, because about 3% of neighboring rows share a sector).
+  That is <strong>156 MB, or 0.16 ms</strong> at the RTX 4090's ~1,000 GB/s. Reading the two indexed matrices in full instead would be 240 MB (0.24 ms): with
+  72-byte rows, a gather saves less than you might hope, because each one still moves a sector.
+  On the shared benchmark GPU, a streaming read reached about 770 GB/s, and a stand-alone gather
+  of one float per row cost 45&ndash;60 bytes of transfer time per row, so about 0.2 ms is the
+  practical floor. The fused CUDA kernel comes within about 10% of it. The ceiling on the speedup is therefore about
+  2&ndash;2.5&times; on this test, and the challenge is about reaching the floor, not about a large
+  factor.
+</p>
+<p>
+  At the batch sizes DQN actually trains with, the picture changes completely. With
+  <code>B</code> = 32 (the Nature DQN minibatch), the reference's 24 launches take about
+  120 &micro;s, the two-kernel CUDA solution about 10 &micro;s and the compiled PyTorch solution
+  about 30 &micro;s. That is wall-clock time per call, measured separately from the table below.
+  Small batches are launch-bound, and fusion is what removes the launches.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Plain float32 PyTorch</h3>
+<p>
+  Dropping float64 and writing the Huber term with <code>F.huber_loss(q_taken, y, delta=kappa)</code>
+  barely helps: still about 20 kernels and the same slow argmax, about 0.31 ms of GPU time. Nothing
+  here is compute-bound. The cost is the number of passes over memory, and the argmax kernel.
+</p>
+
+<h3>2. Let the compiler fuse it (<code>solution.pytorch.py</code>)</h3>
+<p>
+  The same code under <code>torch.compile</code> becomes three kernels. The main one is
+  a reduction over each online row (the argmax) whose epilogue gathers the two single elements,
+  computes the target, the TD error and the Huber term, and writes <code>td_errors</code>. Two
+  small kernels then finish the mean and store it into <code>loss</code>. Use
+  <code>dynamic=False</code>: with dynamic shapes, Inductor cannot specialize its reductions for
+  \(B\), and after a first compile on a small test, the kernel holding the mean took about 70 ms
+  at \(B = 2^{20}\) in our measurement.
+</p>
+
+<h3>3. One thread per transition, staged through shared memory (<code>solution.cu</code>)</h3>
+<p>
+  Each thread scans its own row for the argmax. If it read that row straight from global memory,
+  each warp-wide load would hit 32 addresses 72 bytes apart, and the hardware would have to merge
+  them in L1. Instead, the block first copies its 256 rows (one contiguous 18 KB chunk) into
+  shared memory, thread <code>i</code> loading element <code>i</code>, so the loads are coalesced,
+  and the threads then scan their rows there. That was about 6% faster than direct reads. The scan
+  covers exactly <code>A</code> elements and replaces the best value only on a strict
+  <code>&gt;</code>, so ties go to the lowest index and no padding value ever takes part.
+</p>
+<p>
+  The other two matrices are only indexed. Each thread gathers \(Q_{b,a_b}\) and, for a
+  non-terminal transition only, \(\bar{Q}'_{b,a^*_b}\): a terminal row skips that load entirely
+  and gets \(y = r\) exactly. Reading those rows in full instead would raise the traffic from
+  156 MB to 240 MB (see the floor above). The block reduces its Huber terms with warp shuffles and
+  writes one partial. The grid is capped at 1,024 blocks with a grid-stride loop, so the partials
+  fit in a static <code>__device__</code> array (no allocation per call), and a one-block second
+  kernel adds them in a fixed order and produces the mean.
+</p>
+<p>
+  The alternative to the second kernel is atomics. Per element, <code>atomicAdd</code> on a single
+  float serializes a million updates on one address, and it is inaccurate too (see the
+  pitfalls). Per block (one atomic each) it is fast, but two things follow. <code>loss</code> arrives filled with garbage and must be zeroed first.
+  And float addition is not associative: blocks finish in a different order on every run, so the
+  loss changes in its last bits from run to run. Bitwise reproducibility is worth one more
+  launch of a few microseconds. The "last block done" pattern gets both: each block writes its
+  partial, increments a counter after a <code>__threadfence()</code>, and whichever block arrives
+  last adds the partials in order.
+</p>
+
+<h3>4. Per transition, then <code>vmap</code> (<code>solution.jax.py</code>)</h3>
+<p>
+  The idiomatic JAX version, as in rlax: write the TD error of one transition (an argmax, two
+  indexings) and <code>jax.vmap</code> it over the batch. XLA compiles it into two fusions, the
+  row argmax and then everything else, so the next actions make one round trip through memory:
+  about 0.24 ms of GPU time. <code>gamma</code> and <code>kappa</code> are marked static. A Python
+  float passed to a jitted function is copied to the GPU on every call, and here those two tiny
+  transfers cost 30&ndash;90 &micro;s per call in our measurement. The rest of the gap to the GPU time in the table is JAX's
+  per-call dispatch on arrays shared with PyTorch, which this harness includes in the timing.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 by
+  <code>scripts/validate.py</code>. The GPU was shared with other work, so each value is the typical
+  one of three validation runs; a run that collided with other jobs was up to 2&times; slower.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (24 kernels, float64 vectors)</td><td>0.42 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused kernel + the mean</td><td>0.26 ms</td><td>1.6&times;</td></tr>
+    <tr><td>JAX: vmapped per-transition function (0.24 ms of GPU time, the rest is dispatch)</td><td>0.37&ndash;0.58 ms</td><td>0.7&ndash;1.1&times;</td></tr>
+    <tr><td>CUDA: thread per transition, shared-memory staging</td><td>0.217 ms</td><td>1.9&times;</td></tr>
+    <tr><td>Floor (156 MB at ~1,000 GB/s)</td><td>0.16 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The CUDA kernel moves the floor's 156 MB in 0.217 ms, about 720 GB/s, close to the ~770 GB/s that
+  a pure streaming read reached on this machine; the scattered gathers account for most of the
+  difference.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Vanilla DQN instead of Double DQN.</strong> \(\max_a \bar{Q}'_{b,a}\) is the DQN
+    target. Double DQN takes the argmax over the <em>online</em> network and reads the
+    <em>target</em> network there. Swapping the two roles is just as wrong. A test with
+    <code>q_next_target = -q_next_online</code> makes the two targets differ on every row.
+  </li>
+  <li>
+    <strong>Ties.</strong> A scan with <code>&gt;=</code> keeps the last maximum, not the first.
+    Integer-valued Q-values and constant rows make ties common in the tests.
+  </li>
+  <li>
+    <strong>Padding a row with 0.</strong> A kernel that rounds the action dimension up to a power
+    of two (one warp lane per action, for example) must pad with <code>-inf</code>, the identity of
+    the max. With 0, a row of negative values selects a padded column, and the gather then reads the
+    next row's data. Scanning exactly <code>A</code> elements, as <code>solution.cu</code> does,
+    avoids the question.
+  </li>
+  <li>
+    <strong>The done mask.</strong> <code>dones[b] = 1</code> removes the bootstrap entirely
+    (\(y = r\)). Ignoring it, or multiplying by <code>dones</code> instead of
+    <code>1 - dones</code>, are the classic bugs. A large next-state value on a terminal transition
+    exposes both.
+  </li>
+  <li>
+    <strong>Huber is not smooth L1.</strong> <code>smooth_l1_loss(beta=kappa)</code> is
+    \(H_\kappa / \kappa\), and its default <code>beta = 1</code> ignores \(\kappa\) altogether. With
+    \(\kappa = 1\) all three agree, which hides the bug, so the tests use other values. The same
+    goes for \(\kappa|x| - \kappa/2\) (a missing square) and for clipping the TD error before
+    squaring it.
+  </li>
+  <li>
+    <strong>Sign.</strong> <code>td_errors</code> is prediction minus target. The prioritized replay
+    paper writes the opposite. Priorities only use \(|\delta|\), but the output is compared with its
+    sign.
+  </li>
+  <li>
+    <strong>Outputs start as garbage.</strong> Accumulating into <code>loss</code> (with atomics,
+    or <code>+=</code> from a single thread) requires zeroing it first.
+  </li>
+  <li>
+    <strong>One accumulator for the whole batch loses precision.</strong> With one float
+    <code>atomicAdd</code> of \(H_\kappa(\delta_b) / B\) per transition, the running sum soon dwarfs
+    every new term, and float32 rounds each term to a multiple of the sum's last bit: 2.4e-7 for a
+    sum near 3.7, up to 1% of a term of 1.2e-5. At <code>B</code> = 300,001 the loss ends up about
+    6e-5 off in relative terms, beyond the tolerance, and the error grows with <code>B</code>.
+    Reduce within warps and blocks first, so that each atomic or partial sum adds a whole block's
+    worth; any such order stays well inside the tolerance.
+  </li>
+  <li>
+    <strong>Fixed grids need a grid-stride loop.</strong> A kernel capped at 1,024 blocks of 256
+    threads covers 262,144 rows per sweep. Without the loop it silently skips the rest; a test
+    with 300,001 rows catches it.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> Reading whole rows of <code>q</code> and
+    <code>q_next_target</code>: 240 MB instead of 156 MB. Compiling with dynamic shapes. Per-element
+    float atomics on one address. In the staged CUDA kernel, an <code>A</code> that is a multiple of
+    32 makes every thread of a warp read the same shared-memory bank: pad the row stride to an odd
+    number if that case matters.
+  </li>
+</ul>

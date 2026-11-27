@@ -1,0 +1,88 @@
+<p>
+  Compute, for every token of a batch of sampled completions, the log-probability that a language
+  model assigns to the sampled token and the entropy of its next-token distribution, both from the
+  model's logits. Every RL fine-tuning step of an LLM computes the log-probabilities for the policy
+  and usually for a frozen reference model: in PPO-style RLHF and GRPO (and RL with verifiable
+  rewards in general) they feed the importance ratio \(\pi_\theta / \pi_{\text{old}}\) and the KL
+  penalty to the reference model, and DPO sums them into sequence log-likelihoods. The mean entropy
+  is the standard signal of exploration collapse, and some methods also add it to the loss. The
+  logits form a <code>[N, V]</code> matrix over the whole vocabulary, the largest activation of
+  the step, from which only two numbers per token are needed.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(logits, tokens, log_probs, entropy, temperature, N, V)</code> with the signature unchanged</li>
+  <li>Write the log-probability of <code>tokens[i]</code> into <code>log_probs[i]</code> and the entropy of row <code>i</code> into <code>entropy[i]</code>, both float32 of shape <code>[N]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>logits</code> is a row-major <code>[N, V]</code> bfloat16 matrix: row <code>i</code> holds the
+  unnormalized scores, over the <code>V</code> vocabulary entries, of the distribution that
+  <code>tokens[i]</code> was sampled from. The usual one-position shift (the logits at position
+  \(t\) predict the token at position \(t + 1\)) has already been applied: row <code>i</code> is
+  scored against <code>tokens[i]</code>, not <code>tokens[i + 1]</code>. Sampling divided the
+  logits by the temperature \(\tau\), so the distribution to score is
+</p>
+
+\[
+x_{i,v} = \frac{\text{logits}_{i,v}}{\tau}, \qquad
+\log \pi_i(v) = x_{i,v} - \log \sum_{u=0}^{V-1} e^{x_{i,u}}
+\]
+
+\[
+\text{log_probs}_i = \log \pi_i(\text{tokens}_i), \qquad
+\text{entropy}_i = -\sum_{v=0}^{V-1} \pi_i(v) \log \pi_i(v)
+\]
+
+<p>
+  Logarithms are natural (entropy in nats), and a term with \(\pi_i(v) = 0\) contributes 0, the
+  limit of \(p \log p\). Equivalently, \(\text{entropy}_i = \log \sum_v e^{x_{i,v}} - \sum_v
+  \pi_i(v)\, x_{i,v}\). The temperature applies to both outputs. bfloat16 values are exact in
+  float32, so read them into float32 and compute in float32 or wider: bfloat16 arithmetic
+  (8 significant bits) is not accurate enough. Outputs are compared with a float64 reference to
+  within \(10^{-3}\) absolute plus \(10^{-4}\) relative.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>N</code> = 3, <code>V</code> = 4, <code>temperature</code> = 2 and
+  <code>tokens</code> = [2, 0, 3]:
+</p>
+
+\[
+\text{logits} = \begin{bmatrix} 1 & 1 & 1 & 1 \\ 2 & 0 & 0 & -2 \\ 6 & 0 & 2 & 0 \end{bmatrix}
+\]
+
+<pre>
+log_probs = [-1.386294, -0.626523, -3.210998]
+entropy   = [ 1.386294,  1.164406,  0.672078]
+</pre>
+
+<p>
+  Row 0 is flat, so \(\pi_0\) is uniform: the log-probability is \(-\ln 4\) and the entropy
+  \(\ln 4\). In row 1, \(x = [1, 0, 0, -1]\) and \(\sum_v e^{x_v} = e + 2 + e^{-1} = 5.086161\),
+  so the log-probability of token 0 is \(1 - \ln 5.086161 = -0.626523\) and the entropy is
+  \(\ln 5.086161 - (e - e^{-1}) / 5.086161 = 1.164406\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 65,536, 1 &le; <code>V</code> &le; 262,144 and <code>N</code> &times; <code>V</code> &le; 2<sup>28</sup></li>
+  <li><code>logits</code> is bfloat16 with finite values, |<code>logits</code>| &le; 256; <code>tokens</code> is int32 with 0 &le; <code>tokens[i]</code> &lt; <code>V</code></li>
+  <li>0.5 &le; <code>temperature</code> &le; 2</li>
+  <li>Performance is measured with <code>N</code> = 4,096, <code>V</code> = 32,768, <code>temperature</code> = 0.7</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1805.02867">Online normalizer calculation for softmax, Milakov and Gimelshein (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/2203.02155">Training language models to follow instructions with human feedback, Ouyang et al. (2022)</a></li>
+  <li><a href="https://arxiv.org/abs/2305.18290">Direct Preference Optimization: Your Language Model is Secretly a Reward Model, Rafailov et al. (2023)</a></li>
+  <li><a href="https://arxiv.org/abs/2402.03300">DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models (GRPO), Shao et al. (2024)</a></li>
+  <li><a href="https://arxiv.org/abs/2505.22617">The Entropy Mechanism of Reinforcement Learning for Reasoning Language Models, Cui et al. (2025)</a></li>
+  <li>Implementations: <code>logprobs_from_logits</code> and <code>entropy_from_logits</code> in <a href="https://github.com/volcengine/verl">verl</a> (<code>verl/utils/torch_functional.py</code>), and <code>selective_log_softmax</code> in <a href="https://github.com/huggingface/trl">TRL</a> (<code>trl/trainer/utils.py</code>)</li>
+</ul>

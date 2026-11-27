@@ -1,0 +1,196 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: how much of the two-hot target is nonzero?</summary>
+  <p>
+    Two entries, \(1 - w\) on bin \(j\) and \(w\) on bin \(j + 1\), and they sum to 1. Substitute
+    \(\log p_k = x_k - \operatorname{logsumexp}(x)\) into the cross-entropy and the whole target
+    collapses to two gathered logits:
+    \(\text{loss} = \operatorname{logsumexp}(x) - \big((1 - w)\,x_j + w\,x_{j+1}\big)\). The index
+    and the weight come from the scalar target alone.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the softmax is only ever summed</summary>
+  <p>
+    You never need the probabilities themselves, only two sums over the same exponentials. With
+    \(m = \max_k x_k\), \(s = \sum_k e^{x_k - m}\) and \(t = \sum_k e^{x_k - m}\,k\):
+    \(\operatorname{logsumexp}(x) = m + \log s\), and the expected bin value is
+    \(\text{low} + \Delta\, t / s\). How many bytes does that leave to move per row?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one pass, one row per warp</summary>
+  <p>
+    A row of 255 floats is 1 KB: one warp holds it in eight registers per lane. Load it once,
+    reduce the max, then the two sums, and combine lanes with warp shuffles. For rows of any
+    length, an <em>online</em> softmax rescales \(s\) and \(t\) by \(e^{m_\text{old} - m_\text{new}}\)
+    whenever the running maximum grows, so the row is still streamed only once.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition, written the way the formulas read and computed in float64: it
+  casts the logits to a float64 copy, takes a log-softmax, builds the dense two-hot tensor
+  \(\max(0, 1 - |y - b_k| / \Delta)\) in four in-place passes, multiplies and sums it, then
+  exponentiates the log-probabilities and multiplies them by the bins. Each of those
+  <code>[B, K]</code> float64 tensors is 535 MB at the performance size, so a single call moves
+  about 11 GB through memory. A float32 port of the same formulation (DreamerV3's own code builds the
+  two-hot with <code>one_hot</code> and multiplies it by <code>log_softmax</code>, then decodes with
+  a separate softmax) still moves about 3.5 GB.
+</p>
+<p>
+  Yet every output depends on each logit exactly once. The floor is reading the logits once
+  (262,144 &times; 255 &times; 4 bytes = 267.4 MB) plus the targets (1 MB) and writing the two
+  outputs (2 MB): 270.5 MB, or <strong>0.27 ms</strong> at the RTX 4090's ~1,000 GB/s. The
+  arithmetic, about one exponential per logit, is a few percent of that on the special-function
+  units: this kernel is memory-bound, so the goal is a single pass over the logits with nothing of
+  size <code>[B, K]</code> written back.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Never build the two-hot target</h3>
+<p>
+  Compute the bin position \(u = (y - \text{low}) / \Delta\), the lower bin
+  \(j = \min(\lfloor u \rfloor, K - 2)\) and the weight \(w = u - j\) per row: three scalars instead
+  of a <code>[B, K]</code> tensor. In eager PyTorch, gathering two log-probabilities from
+  <code>log_softmax(logits)</code> and decoding the prediction with
+  <code>log_probs.exp_() @ bins</code> already removes the two-hot construction and its product, but
+  it still writes one <code>[B, K]</code> tensor and reads it twice (about 1.6 GB in all): 1.6 ms,
+  about 9&times; faster than the reference.
+</p>
+
+<h3>2. Fuse the softmax statistics into one reduction (PyTorch, JAX)</h3>
+<p>
+  Write the computation as \(m\), \(s = \sum e^{x - m}\) and \(t = \sum e^{x - m} k\) (Hint 2),
+  plus the two gathered logits. Under <code>torch.compile</code>, Inductor turns the max, the
+  exponential and both sums into one persistent reduction that keeps each row in registers, and
+  folds the gather, the logs and the final <code>copy_</code> into the same kernel (its generated
+  code is a single <code>persistent_reduction</code> launch): <code>solution.pytorch.py</code> reads
+  the logits once. It compiles with
+  <code>dynamic=False</code>, one kernel per shape (Dynamo also specializes on the floats
+  <code>low</code> and <code>high</code> here, so a new bin range recompiles too, which is why the
+  file raises the recompilation limit): a single dynamic-shape kernel, generated and
+  tuned without knowing that <code>K</code> = 255, measured about 20% slower in our benchmark
+  (0.44 ms against 0.37 ms). <code>solution.jax.py</code> is the same program under
+  <code>jax.jit</code>, where XLA fuses the exponential into one multi-output reduction for both sums,
+  so no softmax is stored either. XLA computes the row maximum in a separate reduction, though, so
+  it reads the logits twice and takes at least twice as long as the single-pass kernels (it was
+  also the least stable between runs, 0.8&ndash;1.6 ms). (Writing the online
+  softmax as a custom monoid for <code>lax.reduce</code> is correct but slower still: XLA does not
+  generate a fast kernel for a combiner containing <code>exp</code>.)
+</p>
+
+<h3>3. One warp per row with an online softmax (CUDA)</h3>
+<p>
+  <code>solution.cu</code> assigns a warp to each row, eight rows per block. Each lane loads eight
+  logits strided by 32 before doing any arithmetic on them, so the warp reads 128 consecutive bytes
+  per instruction and every thread has eight independent loads in flight; columns past
+  <code>K</code> are filled with \(-\infty\), whose exponential is 0. One chunk of 256 columns
+  covers DreamerV3's <code>K</code> = 255, so at the performance size the whole row sits in eight
+  registers per lane, as in the compiled PyTorch kernel. Each lane then updates its private
+  \((m, s, t)\): when a chunk raises the maximum, \(s\) and \(t\) are rescaled by
+  \(e^{m_\text{old} - m_\text{new}}\) first, which handles any <code>K</code> in a single streaming
+  pass. Five butterfly shuffles merge the 32 lanes' states with the same rule. Because \(j\)
+  depends only on the target, the two gathered logits are requested before the loop starts: they
+  lie in the row the warp streams anyway, so they cost latency rather than memory traffic, and that
+  latency hides behind the loop.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 with
+  <code>scripts/validate.py</code> (typical values over a few runs; the GPU is shared, so single runs
+  vary). The two rows marked "not a solution file" were timed with the same protocol in a separate
+  script.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, dense two-hot, ~11 GB moved)</td><td>13.9 ms</td><td>1&times;</td></tr>
+    <tr><td>Float32 port of the dense formulation (not a solution file, ~3.5 GB moved)</td><td>4.4 ms</td><td>3.2&times;</td></tr>
+    <tr><td>Eager PyTorch, two gathered log-probabilities (not a solution file)</td><td>1.6 ms</td><td>8.6&times;</td></tr>
+    <tr><td>JAX: <code>jit</code>, gather + fused reductions</td><td>0.8&ndash;1.6 ms</td><td>9&ndash;17&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused reduction</td><td>0.37 ms</td><td>37&times;</td></tr>
+    <tr><td>CUDA: one warp per row, online softmax</td><td>0.34 ms</td><td>41&times;</td></tr>
+    <tr><td>Bandwidth floor (270.5 MB at ~1,000 GB/s)</td><td>0.27 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The two single-pass kernels, compiled PyTorch and CUDA, are as fast as reading memory gets on
+  this GPU: a bare
+  <code>logits.sum()</code> over the same 267 MB takes 0.29 ms, and timed alone on the same inputs the
+  CUDA kernel takes 0.30 ms; the rest of the table's 0.34&ndash;0.37 ms comes from the measurement
+  conditions (fresh inputs for every run, a GPU shared with other work). Neither more warps per
+  block nor a different unroll factor changes the time, which is the signature of a memory-bound
+  kernel.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Squash first, then encode.</strong> The bins live in symlog space, so the two-hot is of
+    \(\operatorname{symlog}(\text{target})\), with its sign: \(\ln(1 + |x|)\) alone maps a
+    reward of &minus;3 onto +1.39. A test of negative targets and the example catch both mistakes.
+  </li>
+  <li>
+    <strong>The upper bin's weight is \((y - b_j)/\Delta\),</strong> the distance to the
+    <em>lower</em> bin. Swapping the two weights still gives a valid distribution that sums to 1,
+    which is why it survives a casual look.
+  </li>
+  <li>
+    <strong>Clamp, and keep \(j \le K - 2\).</strong> Targets beyond the range must put all their
+    weight on an end bin. Without the clamp, \(w\) leaves \([0, 1]\) and extrapolates (a negative
+    weight on one bin), or the index runs past either end. At \(y = \text{high}\) exactly,
+    \(\lfloor u \rfloor = K - 1\) has no upper neighbor: clamping \(j\) to \(K - 2\) gives
+    \(w = 1\) on bin \(K - 1\), the same distribution (TD-MPC2 instead wraps the upper index
+    modulo \(K\), where it gets weight 0). A search for the last bin strictly below
+    \(y\) fails the other way, returning \(-1\) at \(y = \text{low}\). The <code>K</code> = 2 tests
+    and a narrow range with most targets outside it cover these edges.
+  </li>
+  <li>
+    <strong>Derive the index and the weight from the same number.</strong> Taking \(j\) from a
+    search over float32 bins and \(w\) from the fractional part of \(u\) disagrees whenever a target
+    lands within rounding of a bin, and then puts weight 1 on the wrong neighbor. A test with
+    targets exactly on bins catches it.
+  </li>
+  <li>
+    <strong>The bins include both endpoints:</strong> \(\Delta = (\text{high} - \text{low})/(K - 1)\),
+    not histogram-style centers with spacing \((\text{high} - \text{low})/K\). Do not hard-code
+    DreamerV3's [&minus;20, 20] or assume a symmetric range either; one test uses [&minus;3, 7].
+  </li>
+  <li>
+    <strong>Decode in symlog space.</strong> The prediction is
+    \(\operatorname{symexp}(\mathbb{E}[b])\), not \(\mathbb{E}[\operatorname{symexp}(b)]\): with
+    probability spread over many bins of one sign the two can differ by orders of magnitude, because
+    symexp is convex for positive arguments. The 2024 revision of the DreamerV3 paper and its later
+    code place the bins in raw space and interpolate there; that is a different loss, and the
+    example rejects it.
+  </li>
+  <li>
+    <strong>Subtract the row maximum.</strong> <code>exp</code> overflows float32 above 88.7, so
+    logits around 90 give <code>inf</code> without it. At the other end,
+    \(e^{-90} \approx 8 \times 10^{-40}\) is already subnormal in float32: it keeps only a few
+    significant bits, and fast-math exponentials flush it to zero. Computing the loss as
+    \((m - \text{target logit}) + \log s\) also keeps a
+    small loss accurate when the logits are large.
+  </li>
+  <li>
+    <strong>Precision of the bin position.</strong> The loss is piecewise linear in \(u\) with slope
+    \(x_{j+1} - x_j\), so the float32 rounding of \(u\) (a few ulps of \(u\), up to
+    a few \(10^{-5}\) bins at <code>K</code> = 255 and about four times more at <code>K</code> = 1,024) shows up
+    in the loss multiplied by the gap between adjacent logits. That is inherent to computing
+    \(u\) in float32 and sets the 1e-4 tolerance. Do not add avoidable error on top: compute
+    \(\Delta\) from the scalars and \(u = (y - \text{low}) / \Delta\) directly. Taking
+    \(\Delta\) as \(b_1 - b_0\) of float32 bins (from a <code>linspace</code>, say) is off by about
+    \(5 \times 10^{-7}\) relative, which moves \(u\) by \(10^{-4}\) bins at the top of a 255-bin grid
+    and fails the tolerance. If you need better, compute the per-row scalars in float64: there is
+    one of each per row, so it costs next to nothing.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> <code>F.one_hot</code> builds an int64 <code>[B, K]</code>
+    tensor (535 MB here) before you even multiply it. <code>torch.logsumexp</code> in eager mode
+    materializes <code>logits - max</code>. And a separate softmax kernel for the prediction reads
+    and writes the whole batch again.
+  </li>
+</ul>

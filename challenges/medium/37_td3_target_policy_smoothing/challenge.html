@@ -1,0 +1,146 @@
+<p>
+  Compute the critic targets of TD3 (Twin Delayed DDPG) for a minibatch of transitions. TD3 is
+  DDPG, the off-policy actor-critic that learns a deterministic policy and a Q-function from a
+  replay buffer, with three fixes for the errors of DDPG's critic. Two of them are in this target.
+  <em>Clipped double Q-learning</em>, borrowed from double Q-learning, learns two critics and
+  bootstraps from the smaller of their estimates. That counters overestimation, because the actor
+  cannot ratchet up an error that only one critic makes. <em>Target policy smoothing</em> adds
+  clipped noise to the target action, which averages the target over a small neighborhood of
+  actions. That lowers the variance of the target and keeps the critic from developing narrow,
+  exploitable peaks. The third fix, <em>delayed updates</em>, is also for stability: it refreshes
+  the actor and the target networks only every second critic step.
+</p>
+<p>
+  This computation runs on every critic update. TD3 samples a minibatch from the replay buffer,
+  evaluates the slowly updated <em>target</em> actor and both <em>target</em> critics on the next
+  states, and regresses both online critics onto the result. SAC uses the same twin-critic minimum
+  (with an entropy bonus), and the offline method TD3+BC trains exactly these targets.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(next_states, noise, rewards, dones, actor_w1, actor_b1, actor_w2, actor_b2, q1_w1, q1_b1, q1_w2, q1_b2, q2_w1, q2_b1, q2_w2, q2_b2, targets, noise_clip, max_action, gamma, B, S, D, H)</code> with the signature unchanged</li>
+  <li>Write the critic targets into <code>targets</code>, of shape <code>[B]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  All tensors are float32 and row-major, except <code>dones</code> (uint8, 0 or 1). Row
+  <code>b</code> of <code>next_states</code> <code>[B, S]</code> is the next state \(s'\) of
+  transition <code>b</code>, and row <code>b</code> of <code>noise</code> <code>[B, D]</code> is its
+  smoothing noise \(\varepsilon\): Gaussian noise already scaled by <code>policy_noise</code>, in
+  action units, and possibly larger than <code>noise_clip</code>. <code>dones[b] = 1</code> means the
+  episode terminated with transition <code>b</code>, so \(s'\) is terminal and is not
+  bootstrapped. Time-limit truncations are not dones: TD3 bootstraps through them.
+</p>
+<p>
+  Each network has one hidden layer of <code>H</code> units (CleanRL and the authors use two
+  hidden layers of 256; one keeps this challenge compact). Weights are stored
+  <code>[in, out]</code> (the transpose of <code>torch.nn.Linear.weight</code>), so a layer is
+  \(x W + b\) for a row vector \(x\):
+</p>
+<ul>
+  <li>target actor: <code>actor_w1</code> <code>[S, H]</code>, <code>actor_b1</code> <code>[H]</code>, <code>actor_w2</code> <code>[H, D]</code>, <code>actor_b2</code> <code>[D]</code></li>
+  <li>target critic \(i = 1, 2\): <code>qi_w1</code> <code>[S + D, H]</code>, whose first <code>S</code> rows multiply the state and last <code>D</code> rows the action; <code>qi_b1</code> <code>[H]</code>; <code>qi_w2</code> <code>[H]</code> (the output layer's single column); <code>qi_b2</code> <code>[1]</code></li>
+</ul>
+<p>
+  With \(c\) = <code>noise_clip</code>, \(a_{\max}\) = <code>max_action</code>, and relu, tanh and
+  clip applied elementwise:
+</p>
+
+\[
+\mu'(s') = a_{\max} \tanh\!\big(\mathrm{relu}(s' W^{a}_1 + b^{a}_1)\, W^{a}_2 + b^{a}_2\big)
+\]
+
+\[
+a' = \mathrm{clip}\big(\mu'(s') + \mathrm{clip}(\varepsilon, -c, c),\; -a_{\max},\; a_{\max}\big)
+\]
+
+\[
+Q'_i(s', a') = \mathrm{relu}\big([s', a']\, W^{i}_1 + b^{i}_1\big) \cdot w^{i}_2 + b^{i}_2, \qquad i = 1, 2
+\]
+
+\[
+\text{targets}_b = r_b + \gamma \, (1 - d_b) \, \min\big(Q'_1(s', a'), Q'_2(s', a')\big)
+\]
+
+<p>
+  \([s', a']\) is the concatenation (length \(S + D\), state first). The noise is clipped
+  <em>before</em> it is added, and the noisy action is clipped back into the action box
+  \([-a_{\max}, a_{\max}]^D\), as in the authors' implementation. Both \(\varepsilon\) and \(c\)
+  are in action units: the authors pass <code>policy_noise</code> = 0.2 \(a_{\max}\) and
+  <code>noise_clip</code> = 0.5 \(a_{\max}\). (CleanRL keeps both in units of its action scale and
+  multiplies the clipped noise by that scale. For a symmetric box, that is the formula above with
+  \(\varepsilon\) and \(c\) multiplied by \(a_{\max}\).) The targets are constants for the critic
+  loss, so nothing here needs gradients.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>S</code> = 2, <code>D</code> = 1, <code>H</code> = 2,
+  <code>noise_clip</code> = 0.5, <code>max_action</code> = 2, <code>gamma</code> = 0.9 and
+</p>
+
+\[
+\text{next_states} = \begin{bmatrix} 1 & 1 \\ 3 & 0 \\ 0 & 3 \\ 2 & 2 \end{bmatrix}, \quad
+\text{noise} = \begin{bmatrix} 0.25 \\ 1.5 \\ 3 \\ -0.75 \end{bmatrix}, \quad
+\text{rewards} = \begin{bmatrix} 1 \\ 0.5 \\ -1 \\ 2 \end{bmatrix}, \quad
+\text{dones} = \begin{bmatrix} 0 \\ 0 \\ 0 \\ 1 \end{bmatrix}
+\]
+
+\[
+\text{actor_w1} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}, \quad
+\text{actor_b1} = \begin{bmatrix} 0 & 0 \end{bmatrix}, \quad
+\text{actor_w2} = \begin{bmatrix} 4 \\ -4 \end{bmatrix}, \quad
+\text{actor_b2} = \begin{bmatrix} 0 \end{bmatrix}
+\]
+
+\[
+\text{q1_w1} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & -1 \end{bmatrix}, \quad
+\text{q1_b1} = \begin{bmatrix} 0 & 0 \end{bmatrix}, \quad
+\text{q1_w2} = \begin{bmatrix} 1 & 1 \end{bmatrix}, \quad
+\text{q1_b2} = \begin{bmatrix} 0 \end{bmatrix}
+\]
+
+\[
+\text{q2_w1} = \begin{bmatrix} 0 & 1 \\ 0 & 1 \\ 1 & 0 \end{bmatrix}, \quad
+\text{q2_b1} = \begin{bmatrix} 1 & 0 \end{bmatrix}, \quad
+\text{q2_w2} = \begin{bmatrix} 2 & 1 \end{bmatrix}, \quad
+\text{q2_b2} = \begin{bmatrix} -1 \end{bmatrix}
+\]
+
+<p>the output is</p>
+<pre>
+targets = [2.8, 5.0, 0.8, 2.0]
+</pre>
+<p>
+  Writing \(s' = (s'_1, s'_2)\), the actor computes
+  \(\mu' = 2 \tanh(4\,\mathrm{relu}(s'_1) - 4\,\mathrm{relu}(s'_2))\): 0 for rows 0 and 3, and
+  \(\pm 2\) for rows 1 and 2 (\(\tanh(12)\) rounds to 1 in float32). The critics are
+  \(Q'_1 = \mathrm{relu}(s'_1 + a') + \mathrm{relu}(s'_2 - a')\) and
+  \(Q'_2 = 2\,\mathrm{relu}(a' + 1) + \mathrm{relu}(s'_1 + s'_2) - 1\).
+</p>
+<ul>
+  <li>Row 0: \(a' = 0.25\), \(Q'_1 = 2\), \(Q'_2 = 3.5\), so the target is \(1 + 0.9 \cdot 2 = 2.8\).</li>
+  <li>Row 1: the noise 1.5 is clipped to 0.5, and \(2 + 0.5\) is clipped to \(a' = 2\). \(Q'_1 = 5\), \(Q'_2 = 8\), target \(0.5 + 0.9 \cdot 5 = 5\).</li>
+  <li>Row 2: the noise 3 is clipped to 0.5, so \(a' = -1.5\). \(Q'_1 = 4.5\), \(Q'_2 = 2\): the minimum picks critic 2, target \(-1 + 0.9 \cdot 2 = 0.8\).</li>
+  <li>Row 3 is terminal: the target is the reward, 2 (both critics say 4).</li>
+</ul>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 131,072, 1 &le; <code>S</code> &le; 64, 1 &le; <code>D</code> &le; 16 and 1 &le; <code>H</code> &le; 512</li>
+  <li><code>noise_clip</code> &ge; 0, <code>max_action</code> &gt; 0 and 0 &le; <code>gamma</code> &le; 1</li>
+  <li>Weights are initialized like <code>torch.nn.Linear</code>; some tests scale the output layers up, to saturate the actor or to give Q-values of up to a few hundred</li>
+  <li>Performance is measured with <code>B</code> = 65,536, <code>S</code> = 17, <code>D</code> = 6, <code>H</code> = 256, <code>noise_clip</code> = 0.5, <code>max_action</code> = 1, <code>gamma</code> = 0.99</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1802.09477">Addressing Function Approximation Error in Actor-Critic Methods (TD3), Fujimoto, van Hoof and Meger (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1509.02971">Continuous Control with Deep Reinforcement Learning (DDPG), Lillicrap et al. (2015)</a></li>
+  <li><a href="https://arxiv.org/abs/1509.06461">Deep Reinforcement Learning with Double Q-learning, van Hasselt, Guez and Silver (2015)</a></li>
+  <li><a href="https://arxiv.org/abs/2106.06860">A Minimalist Approach to Offline Reinforcement Learning (TD3+BC), Fujimoto and Gu (2021)</a></li>
+  <li><a href="https://github.com/sfujim/TD3/blob/master/TD3.py">The authors' TD3 implementation</a> and <a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/td3_continuous_action.py">CleanRL's <code>td3_continuous_action.py</code></a></li>
+</ul>

@@ -1,0 +1,123 @@
+<p>
+  Compute the self-normalized importance weights, their effective sample size and the REINFORCE
+  surrogate loss for a batch of episodes collected by <em>older</em> versions of the policy.
+  REINFORCE raises the log-likelihood of each episode's actions in proportion to its return, and
+  REINFORCE with a baseline centers those returns, but both need episodes sampled from the current
+  policy: after a single gradient step every episode is stale. Importance sampling reuses them by
+  weighting each episode with the likelihood ratio \(\pi(\tau) / \mu(\tau)\) of the current policy
+  \(\pi\) to the behavior policy \(\mu\) that collected it (the environment's transition
+  probabilities cancel), so a learner can take many gradient steps per batch or learn from a buffer
+  of past episodes. This computation runs once per gradient step, after the forward pass has
+  produced the current log-probabilities of the stored actions and before the loss is
+  backpropagated. Constraining how far the ratio may move gives TRPO and clipping it gives PPO;
+  applying it per decision and truncating it gives Retrace and the V-trace targets of IMPALA
+  (challenge 12).
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(log_probs, behavior_log_probs, episode_returns, lengths, weights, ess, loss, N, T)</code> with the signature unchanged</li>
+  <li>Write the normalized importance weights into <code>weights</code> (shape <code>[N]</code>), the effective sample size into <code>ess</code> and the surrogate loss into <code>loss</code> (both of shape <code>[1]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The batch holds <code>N</code> episodes, one per row, padded to <code>T</code> steps (an episode
+  buffer is episode-major, unlike a time-major rollout: each episode's steps are contiguous in
+  memory):
+  <code>log_probs[n, t]</code> is \(\log \pi(a_t \mid s_t)\) of the action episode <code>n</code> took at
+  step <code>t</code> under the current policy, <code>behavior_log_probs[n, t]</code> is
+  \(\log \mu(a_t \mid s_t)\), recorded when the episode was collected, and
+  <code>episode_returns[n]</code> is the episode's discounted return \(G_n\). Episode <code>n</code>
+  has \(L_n\) = <code>lengths[n]</code> steps: entries with \(t \lt L_n\) are real, and entries with
+  \(t \ge L_n\) are padding that holds arbitrary finite garbage (up to \(\pm 3.4 \times 10^{38}\)),
+  which must not influence any output, not even through an <code>inf</code> or a <code>NaN</code>.
+</p>
+<p>
+  Each episode's log importance weight and log-likelihood are sums over its real steps:
+</p>
+\[
+\log w_n = \sum_{t=0}^{L_n - 1} \big(\log \pi_{n,t} - \log \mu_{n,t}\big), \qquad
+S_n = \sum_{t=0}^{L_n - 1} \log \pi_{n,t}
+\]
+<p>
+  The weights are self-normalized over the batch (a softmax over <code>n</code>), and the effective
+  sample size and the loss follow from them:
+</p>
+\[
+\text{weights}_n = \frac{\exp(\log w_n - M)}{\sum_{m} \exp(\log w_m - M)}, \quad M = \max_m \log w_m,
+\qquad
+\text{ess} = \frac{1}{\sum_n \text{weights}_n^2},
+\qquad
+\text{loss} = -\sum_n \text{weights}_n \, G_n \, S_n
+\]
+<ul>
+  <li>
+    <strong>Stay in log space.</strong> \(\exp(\log w_n)\) is the product of \(L_n\) per-step ratios: a
+    product of hundreds of them overflows or underflows float32, which only covers
+    \(e^{\pm 88}\). Subtracting the max does not change the weights and keeps every exponent
+    \(\le 0\). Accumulate the per-step differences \(\log \pi - \log \mu\): subtracting the two
+    summed log-likelihoods instead (each in the thousands) cancels catastrophically in float32 and
+    exceeds the tolerance on long episodes.
+  </li>
+  <li>
+    <strong>The loss is a surrogate.</strong> The weights are treated as constants (in a training loop they
+    are detached), so minimizing the loss follows
+    \(\sum_n \text{weights}_n G_n \nabla_\theta \log \pi_\theta(\tau_n)\), the weighted importance
+    sampling estimate of the policy gradient, where
+    \(\nabla_\theta \log \pi_\theta(\tau_n) = \nabla_\theta S_n\). Its value is only reported.
+  </li>
+  <li>
+    <strong>Why self-normalize.</strong> Ordinary importance sampling, \(\frac{1}{N} \sum_n w_n G_n\), is
+    unbiased, but its variance grows exponentially with the episode length. The self-normalized
+    estimate \(\sum_n \text{weights}_n G_n\) is a convex combination of the returns, so it can never
+    leave \([\min G, \max G]\): it trades a bias of order \(1/N\) (it is still consistent) for a far
+    smaller variance. <code>ess</code>, between 1 and <code>N</code>, says how many episodes
+    effectively carry the estimate; when it collapses, the data is too stale.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>N</code> = 3, <code>T</code> = 4, <code>lengths</code> = [4, 2, 1],
+  <code>episode_returns</code> = [1.0, -2.0, 0.5] and padding garbage of \(\pm 10^{30}\):
+</p>
+\[
+\text{log_probs} = \begin{bmatrix} -0.5 & -1 & -0.25 & -2 \\ -1.5 & -0.5 & 10^{30} & -10^{30} \\ -0.25 & -10^{30} & 10^{30} & 10^{30} \end{bmatrix}, \quad
+\text{behavior_log_probs} = \begin{bmatrix} -1 & -1 & -0.5 & -1.5 \\ -0.5 & -1 & -10^{30} & 10^{30} \\ -1.25 & 10^{30} & -10^{30} & 10^{30} \end{bmatrix}
+\]
+<p>
+  The log-weights are \(\log w = [0.25, -0.5, 1.0]\) (for episode 0: \(0.5 + 0 + 0.25 - 0.5\)) and the
+  log-likelihoods \(S = [-3.75, -2, -0.25]\). With \(M = 1\), the exponentials are
+  \([e^{-0.75}, e^{-1.5}, 1] = [0.4723666, 0.2231302, 1]\), whose sum is 1.6954967, so:
+</p>
+<pre>
+weights = [0.2786007, 0.1316016, 0.5897977]
+ess     = [2.2583629]
+loss    = [0.5920707]
+</pre>
+<p>
+  The loss is \(-(0.2786007 \cdot 1 \cdot (-3.75) + 0.1316016 \cdot (-2) \cdot (-2) + 0.5897977 \cdot 0.5 \cdot (-0.25))\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 65,536, 1 &le; <code>T</code> &le; 4,096 and <code>N</code> &times; <code>T</code> &le; 67,108,864</li>
+  <li>1 &le; <code>lengths[n]</code> &le; <code>T</code>; <code>lengths</code> is int32</li>
+  <li>On real steps, <code>log_probs</code> and <code>behavior_log_probs</code> lie in [-20, 20] (log-densities of continuous actions may be positive); padding entries are any finite float32 values</li>
+  <li>Every log-weight satisfies \(|\log w_n| \le 200\), far beyond the \(\pm 88\) range of float32's <code>exp</code></li>
+  <li>|<code>episode_returns[n]</code>| &le; 1,000; all floating-point inputs are float32</li>
+  <li>Performance is measured with <code>N</code> = 32,768, <code>T</code> = 1,000 and lengths uniform in [1, 1,000]</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton and Barto (2018), section 5.5: ordinary and weighted importance sampling</a></li>
+  <li>Eligibility Traces for Off-Policy Policy Evaluation, Precup, Sutton and Singh, ICML (2000): weighted and per-decision importance sampling</li>
+  <li><a href="https://link.springer.com/article/10.1007/BF00992696">Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning, Williams (1992)</a>: REINFORCE</li>
+  <li><a href="https://arxiv.org/abs/1205.4839">Off-Policy Actor-Critic, Degris, White and Sutton (2012)</a></li>
+  <li><a href="https://arxiv.org/abs/1606.02647">Safe and Efficient Off-Policy Reinforcement Learning (Retrace), Munos et al. (2016)</a> and <a href="https://arxiv.org/abs/1802.01561">IMPALA (V-trace), Espeholt et al. (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1502.05477">Trust Region Policy Optimization, Schulman et al. (2015)</a> and <a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1805.02867">Online Normalizer Calculation for Softmax, Milakov and Gimelshein (2018)</a>: the online softmax merge</li>
+</ul>

@@ -1,6 +1,6 @@
 """Runs one solution against one challenge on the local GPU.
 
-Usage: runner.py <challenge_dir> <pytorch|triton|cuda|jax> <run|submit> <solution_file> [--baseline]
+Usage: runner.py <challenge_dir> <pytorch|cuda|jax> <run|submit> <solution_file> [--baseline]
        runner.py <challenge_dir> <language> functional <solution_file>   (no timing)
        runner.py <challenge_dir> <language> stress <solution_file> <rounds>
 
@@ -48,7 +48,9 @@ def finish(status, **extra):
 
 # ---------------------------------------------------------------- compile (CUDA)
 if lang == "cuda":
-    nvcc = os.environ.get("NVCC", "nvcc")
+    from core import toolchain
+
+    nvcc = toolchain.nvcc()
     cap = subprocess.run(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", "0"],
         capture_output=True,
@@ -182,7 +184,7 @@ else:
         log("No `solve` function found in the solution.", "err")
         finish("Runtime Error")
 
-    if lang in ("pytorch", "triton"):
+    if lang == "pytorch":
 
         def call_solution(test):
             args = [test[name] for name in signature]
@@ -329,6 +331,7 @@ def main():
     if mode == "stress":  # scripts/validate.py --stress K: other seeds, many fresh inputs
         rounds = int(sys.argv[5])
         for k in range(1, rounds + 1):
+            torch.manual_seed(10**6 + k)  # generators may draw real tensors too
             tests = ch.generate_functional_test()
             for i, test in enumerate(tests, 1):
                 torch.manual_seed(1000 * k + 7919 * i)
@@ -347,9 +350,8 @@ def main():
             del test
         finish("Stress Passed")
 
-    tests = ch.generate_functional_test()
-    if mode == "functional":  # correctness only, for scripts/run_solution.py
-        tests = [ch.generate_example_test(), *tests]
+    torch.manual_seed(1000)  # generators may draw real tensors too
+    tests = ch.generate_functional_test()  # the first one is the example
     log(f"Running {len(tests)} functional tests on {gpu}...", "dim")
     for i, test in enumerate(tests, 1):
         torch.manual_seed(1000 + i)  # random specs are the same on every submission

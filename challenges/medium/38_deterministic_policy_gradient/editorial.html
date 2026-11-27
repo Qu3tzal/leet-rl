@@ -1,0 +1,267 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does the critic contribute?</summary>
+  <p>
+    With the critic frozen, all the actor needs from it is \(\nabla_a Q(s, a)\) at
+    \(a = \mu(s)\). Since \(z_q = s W_{q1}^{s} + a W_{q1}^{a} + b_{q1}\), the action enters the critic
+    only through the last <code>D</code> rows of <code>Wq1</code>: the gradient is the ReLU mask
+    of the critic's hidden layer, times <code>wq2</code>, times those rows transposed. The state
+    rows matter only in the forward pass.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes the reference moves</summary>
+  <p>
+    Every intermediate of the forward and backward passes is a <code>[B, H]</code> tensor except
+    \(z_2\), \(a\) and \(\partial L / \partial a\), which are <code>[B, D]</code>. At
+    <code>B</code> = 65,536 and <code>H</code> = 256, each <code>[B, H]</code> tensor is 67 MB in
+    float32, while the whole input is 4.5 MB of states. How much of that traffic is necessary?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: weight gradients are matrix products</summary>
+  <p>
+    \(\text{grad_Wa1} = s^{\top}\delta_1\) is a sum over the batch of per-sample outer products.
+    Split the work in two: everything per sample (both forward passes and the backward pass down
+    to \(\delta_2\), which is only <code>D</code> floats per sample), then the reductions over the
+    batch, which recompute the cheap \(z_1 = s W_{a1} + b_{a1}\) (only <code>S</code> terms) instead
+    of reading it back from memory.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference runs PyTorch autograd in float64. GeForce GPUs execute float64 at 1/64 of the
+  float32 rate (~1.3 TFLOP/s on an RTX 4090), and autograd materializes every intermediate: the
+  <code>[B, S + D]</code> concatenation, then \(z_1\), \(h_1\), \(z_q\), the critic's hidden
+  activations, their gradients and the ReLU masks. That is about a dozen <code>[B, H]</code>
+  tensors of 134 MB each in float64, each written and read back by a separate kernel.
+</p>
+<p>
+  The necessary work is small. The matrix products of the forward and backward passes cost
+  \(2BH(3S + 5D + 1) = 2.75\) GFLOP for the performance test (forward: \(sW_{a1}\), \(h_1W_{a2}\),
+  \([s, a]W_{q1}\), \(\cdot\,w_{q2}\); backward: \(\partial L/\partial a\), \(h_1^{\top}\delta_2\),
+  \(\delta_2 W_{a2}^{\top}\), \(s^{\top}\delta_1\)). At the RTX 4090's ~80 TFLOP/s of float32 FMA that
+  is a <strong>34 &micro;s</strong> floor. The memory floor is lower still: 4.5 MB of states in and
+  25 KB of gradients out, about 5 &micro;s. The problem is compute-bound once the
+  <code>[B, H]</code> activations stay on chip. Each one that goes to memory is 67 MB in float32,
+  and writing it and reading it back costs about 130 &micro;s, four times the whole floor.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, a manual backward, no concatenation (PyTorch)</h3>
+<p>
+  <code>solution.pytorch.py</code> writes the backward pass by hand in float32: eight matrix
+  products and a dot product, with no autograd graph. Three ideas make it lean:
+</p>
+<ul>
+  <li>
+    <strong>Split <code>Wq1</code> instead of concatenating.</strong>
+    \([s, a]W_{q1} = sW_{q1}[{:}S] + aW_{q1}[S{:}]\): two GEMMs into one buffer
+    (<code>addmm</code> then <code>addmm_</code>), with views of the weight, so the
+    <code>[B, S + D]</code> input is never built.
+  </li>
+  <li>
+    <strong>Fold the per-unit constants into a tiny matrix.</strong>
+    \(\partial L/\partial a = -\tfrac{1}{B}(\mathrm{relu}'(z_q) \odot w_{q2})\,{W_{q1}^{a}}^{\top}
+    = \mathrm{relu}'(z_q)\,M\) with \(M = -\tfrac{1}{B}\,\mathrm{diag}(w_{q2})\,{W_{q1}^{a}}^{\top}\)
+    (<code>[H, D]</code>, computed once). The mask is <code>sign(relu(z))</code>, computed in
+    place over the activation buffer that is no longer needed (it is exactly 0 at
+    \(z = 0\)).
+  </li>
+  <li>
+    <strong>Fold the bias gradient into the weight-gradient GEMM.</strong>
+    \([\text{grad_Wa1}; \text{grad_ba1}] = [s, \mathbf{1}]^{\top}\delta_1\): one pass over
+    \(\delta_1\) instead of a GEMM plus a separate column sum.
+  </li>
+</ul>
+<p>
+  Most of the gain over the reference comes from float32. The remaining cost is about a dozen
+  passes over <code>[B, H]</code> tensors and cuBLAS GEMMs with awkward shapes (\(K = 17\),
+  \(N = 6\)), which use the GPU poorly.
+</p>
+
+<h3>2. Two fused kernels: per-sample work, then batch reductions (CUDA)</h3>
+<p>
+  <code>solution.cu</code> keeps every <code>[B, H]</code> activation on chip. The update holds
+  two kinds of work, and each gets its own kernel: the per-sample work (both forward passes and
+  the backward pass down to \(\delta_2\)), then the per-parameter reductions over the batch
+  (\(dW = X^{\top}\delta\)). Both use scalar float32 FMAs on the CUDA cores, so the arithmetic is
+  true float32. Per-thread vectors (a state, an action, a weight column) live in registers, which
+  needs compile-time sizes: the kernels are templated on bounds, \(S \le 24\) and \(D \le 8\) for
+  MuJoCo-scale networks, and every vector is zero-padded so that the padding adds nothing to any
+  dot product.
+</p>
+<ul>
+  <li>
+    <strong>Per-sample kernel: a thread per sample (two, in fact).</strong> Each thread walks the
+    hidden units twice. The first loop computes \(h_1\) one unit at a time and accumulates
+    \(z_2\). The second runs the critic: \(z_q\) from the two halves of <code>Wq1</code>, its ReLU
+    mask, \(Q\) and \(\nabla_a Q\). A fused epilogue applies \(-\text{max_action}\,(1 - u^2)/B\)
+    and writes \(\delta_2\): 24 bytes per sample, 1.5 MB in all, the only intermediate that
+    reaches memory. The block's sum of \(Q\) is reduced with warp shuffles and added to the loss
+    with a single atomic.
+  </li>
+  <li>
+    <strong>Broadcast weights, packed per unit.</strong> All threads of a warp read the same
+    weights at the same time, so every weight load is a broadcast. A small pack kernel first
+    gathers every parameter of hidden unit \(j\) (column \(j\) of <code>Wa1</code> and of
+    <code>Wq1</code>, row \(j\) of <code>Wa2</code>, the biases and <code>wq2[j]</code>) into one
+    zero-padded, 16-byte-aligned record. The loop then reads each record with a few
+    constant-offset <code>float4</code> loads instead of dozens of loads strided by
+    <code>H</code>.
+  </li>
+  <li>
+    <strong>Why two samples per thread.</strong> A broadcast still delivers a private copy of the
+    weight to all 32 threads. That delivery (128 bytes per clock per SM) alone takes about
+    110 &micro;s here when each thread has one sample; the kernel measured 170 &micro;s. Giving each
+    thread two samples makes every loaded weight feed two FMAs (130 &micro;s). Three or four
+    samples per thread barely help: with 65,536 samples there are then too few warps to hide
+    latency.
+  </li>
+  <li>
+    <strong>Reduction kernel: a thread per hidden unit.</strong> Thread \(j\) holds column \(j\) of
+    <code>Wa1</code>, row \(j\) of <code>Wa2</code> and their gradient accumulators in registers.
+    Samples stream through shared memory 32 at a time, read as <code>float4</code> broadcasts.
+    For each sample the thread recomputes \(z_{1,j}\) from the state (<code>S</code> FMAs, far
+    cheaper than storing \(z_1\) and reading it back), forms \(\delta_{1,j}\) with the ReLU mask
+    and adds the outer-product terms. One thread per hidden unit is only <code>H</code> threads,
+    so this is a split-K reduction: the grid's second dimension cuts the batch into slices, enough
+    for about 1,024 warps in flight, and each block ends with one atomic add per gradient
+    element. That is why <code>solve</code> first zeroes the outputs with
+    <code>cudaMemsetAsync</code>: they arrive full of garbage. Per-sample work wants a thread per
+    sample; per-parameter reductions want a thread per parameter.
+  </li>
+</ul>
+
+<h3>3. Let autodiff do it (JAX)</h3>
+<p>
+  <code>solution.jax.py</code> is the idiomatic version. It writes the loss as a function of the
+  actor's parameters only, closes over the critic's parameters as constants, and calls
+  <code>jax.value_and_grad</code>. XLA compiles the forward and backward passes into one
+  program and fuses the elementwise work, but it still materializes the <code>[B, H]</code>
+  activations between its cuBLAS calls. It shows that the hand-derived backward is exactly what
+  autodiff computes. In a real DDPG it is usually the right trade-off.
+</p>
+
+<h3>The realistic regime: small minibatches</h3>
+<p>
+  DDPG and TD3 usually train on minibatches of 256, where the whole update is only 10 MFLOP.
+  Measured at <code>B</code> = 256 on the same GPU (median of 15 calls, typical of two runs):
+</p>
+<table>
+  <thead><tr><th>Implementation (B = 256)</th><th>Time</th></tr></thead>
+  <tbody>
+    <tr><td>Reference</td><td>0.51 ms</td></tr>
+    <tr><td>JAX</td><td>0.55 ms</td></tr>
+    <tr><td>PyTorch (about 30 kernel launches)</td><td>0.19 ms</td></tr>
+    <tr><td>PyTorch, replayed as a CUDA graph</td><td>0.066 ms</td></tr>
+    <tr><td>CUDA (5 memsets + 3 kernels)</td><td>0.12 ms</td></tr>
+  </tbody>
+</table>
+<p>
+  Two things change at this size. First, launches dominate. The GPU finishes each small kernel
+  in a few microseconds, so the cost is the CPU issuing them: about 5 &micro;s per PyTorch op. A
+  CUDA graph records the whole sequence once (with static input and output buffers) and replays
+  it with one launch: 3&times; faster for the PyTorch solution. Training loops get the same effect
+  from <code>torch.compile(mode="reduce-overhead")</code> or by jitting the whole update step in
+  JAX.
+</p>
+<p>
+  Second, the parallelism of the large-batch design is gone. The CUDA per-sample kernel has
+  only 128 threads for 256 samples. Most of the GPU idles while each thread walks the 256 hidden
+  units one after another, and the latency of every step is exposed. For small batches,
+  parallelize over the hidden units instead: a thread per hidden unit for a few samples at a
+  time, with shared-memory reductions over <code>H</code> for \(z_2\), \(\nabla_a Q\) and \(Q\).
+  One kernel can then do the whole update, finishing the batch reduction with atomics. None of
+  the solutions here implements this design.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test as measured by <code>scripts/validate.py</code> on an
+  RTX 4090, over three validation runs. The GPU was shared with another user's process, which
+  slowed some runs by up to 3&times;; the lower number of each range is the typical one, and each
+  speedup range is over the same runs:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 autograd)</td><td>7.8&ndash;12.3 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: <code>value_and_grad</code> over the actor parameters</td><td>1.2&ndash;1.6 ms</td><td>6&ndash;8&times;</td></tr>
+    <tr><td>PyTorch: float32 manual backward, split <code>Wq1</code></td><td>1.2&ndash;1.7 ms</td><td>~7&times;</td></tr>
+    <tr><td>CUDA: thread per two samples + thread per hidden unit</td><td>0.22&ndash;0.23 ms</td><td>34&ndash;56&times;</td></tr>
+    <tr><td>Compute floor (2.75 GFLOP at ~80 TFLOP/s)</td><td>0.034 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The CUDA solution, the fastest, is still about 6&times; above the floor. The narrow dimensions
+  (\(K = S = 17\), \(N = D = 6\)) make register blocking hard: a GEMM reaches peak by reusing each
+  loaded value across a tile of outputs, and these tiles are thin (the per-sample kernel reuses
+  each weight across only two samples). Closing the gap would take a hand-tiled kernel that
+  blocks over samples and hidden units at once, or tensor-core MMAs on exactly sized tiles
+  (<code>m16n8k8</code> for TF32). Neither is implemented here. Plain TF32 keeps 10 mantissa bits
+  and fails this tolerance, so the tensor-core kernel would split each float32 operand into a
+  TF32 head and a TF32 remainder and sum three tensor-core products
+  (\(hi \cdot hi + hi \cdot lo + lo \cdot hi\)). Only the \(lo \cdot lo\) term is dropped, at
+  most \(2^{-22}\) of each product: nearly float32 accuracy.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>\(\mathrm{relu}'(0) = 0\).</strong> Writing the mask as <code>z &gt;= 0</code> gives
+    a different gradient whenever a pre-activation is exactly zero, which happens with
+    integer-valued data and with sparse inputs. Two integer-valued functional tests make many
+    actor and critic pre-activations exactly 0.
+  </li>
+  <li>
+    <strong>Which rows of <code>Wq1</code> are the action's.</strong> The critic's input is
+    \([s, a]\), so the action rows are the <em>last</em> <code>D</code> rows,
+    <code>Wq1[S:]</code>. <code>Wq1[:D]</code> has the same shape and silently gives a wrong
+    gradient; a test with <code>S</code> = <code>D</code> rules out any shape-based luck.
+  </li>
+  <li>
+    <strong><code>max_action</code> appears twice.</strong> It scales the action fed to the
+    critic, and it multiplies the chain rule through \(\tanh\). And \(\tanh'(z_2) = 1 - u^2\) with
+    \(u = \tanh(z_2)\), not \(1 - a^2\): the two differ unless <code>max_action</code> = 1, and
+    \(1 - a^2\) can even be negative.
+  </li>
+  <li>
+    <strong>Saturated <code>tanh</code>.</strong> A policy whose pre-activations reach the
+    hundreds is common in DDPG (the actor pushes actions to the bounds). Use the library
+    <code>tanh</code>: \((e^z - e^{-z})/(e^z + e^{-z})\) overflows to NaN beyond \(|z| = 88\) in float32.
+    The gradient there is (correctly) zero. Near saturation, \(1 - u^2\) computed in float32 loses
+    its relative accuracy (\(u\) rounds to within an ulp of 1); the error is tiny in absolute terms,
+    which is why the comparison has an absolute tolerance and float32 autograd still passes.
+  </li>
+  <li>
+    <strong>The mean and the sign.</strong> The loss is \(-\text{mean}(Q)\): every gradient
+    carries a \(-1/B\). Summing instead of averaging scales the gradients by <code>B</code>, so
+    the learning rate would need to change with the batch size.
+  </li>
+  <li>
+    <strong>Frozen is not detached.</strong> In autograd frameworks, compute
+    \(Q(s, \mu(s))\) with the critic's parameters excluded from the gradient (or zero their
+    gradients before the critic's next update), but never detach the action: the gradient
+    through the action is the whole point. In CleanRL's DDPG, the actor's
+    <code>backward()</code> also fills the critic's <code>.grad</code> buffers; this is harmless
+    only because the critic's optimizer zeroes them before its next update, and only the actor's
+    optimizer steps after the actor loss.
+  </li>
+  <li>
+    <strong>TF32 matrix products.</strong> TF32 fails this challenge's tolerance, and it can also
+    flip ReLU masks. The runner turns it off in cuBLAS and XLA, so <code>torch.matmul</code> and
+    <code>jnp.dot</code> are true float32 here, but in your own training code XLA uses TF32 for
+    float32 matmuls by default on RTX 30/40-series GPUs. A hand-written CUDA kernel that issues
+    TF32 tensor-core MMAs is not covered by the runner's setting: it needs the three-product split
+    above, or float32 FMAs on the CUDA cores.
+  </li>
+  <li>
+    <strong>Allocation inside <code>solve</code>.</strong> <code>cudaMalloc</code> costs more than
+    the whole update. So does <code>cudaMallocAsync</code> with the default memory pool, because
+    the pool returns its memory to the driver at every synchronization: the first version of the
+    CUDA solution spent most of its time re-mapping its 1.5 MB scratch buffer. Keep scratch
+    buffers across calls, as PyTorch's caching allocator does for the PyTorch solution.
+  </li>
+</ul>

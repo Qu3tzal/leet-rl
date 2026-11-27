@@ -1,0 +1,100 @@
+<p>
+  Choose one action per environment with epsilon-greedy exploration. This is how DQN and its
+  descendants (Double DQN, Ape-X, R2D2) act at every environment step: the Q-network scores all
+  actions of each environment's current observation, and each environment takes its
+  highest-scoring action, except that with probability \(\varepsilon\) it takes a uniformly random
+  action instead. Annealing \(\varepsilon\) from 1 toward a small value during training moves the
+  agent from pure exploration to mostly exploitation. With many vectorized environments, this
+  selection runs on the GPU right after the Q-network's forward pass. The random numbers are given
+  as inputs, so the result is deterministic.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(q_values, uniforms, random_actions, actions, epsilon, B, A)</code> with the signature unchanged</li>
+  <li>Write the action chosen for every environment into <code>actions</code>, of shape <code>[B]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>q_values</code> is a row-major <code>[B, A]</code> matrix: row <code>b</code> holds the
+  Q-values of the <code>A</code> actions of environment <code>b</code>, so element
+  <code>(b, a)</code> is at offset <code>b * A + a</code>. Writing \(Q_{b,a}\) for
+  <code>q_values[b, a]</code>, \(u_b\) for <code>uniforms[b]</code> and \(r_b\) for
+  <code>random_actions[b]</code>:
+</p>
+
+\[
+\text{actions}_b =
+\begin{cases}
+r_b & \text{if } u_b \lt \varepsilon \quad \text{(explore)} \\
+\min \{\, a : Q_{b,a} = \max_{a'} Q_{b,a'} \,\} & \text{otherwise} \quad \text{(act greedily)}
+\end{cases}
+\]
+
+<ul>
+  <li>
+    <strong>The coin flip is a strict comparison.</strong> A uniform exactly equal to
+    <code>epsilon</code> acts greedily. So <code>epsilon</code> = 0 always acts greedily, and
+    <code>epsilon</code> = 1 always explores (every uniform is below 1).
+  </li>
+  <li>
+    <strong>The comparison is in float32.</strong> <code>epsilon</code> is a float32 value (the
+    CUDA <code>solve</code> receives it as a <code>float</code>), and in every test it is exactly
+    representable in float32, so comparing in float64 gives the same answer.
+  </li>
+  <li>
+    <strong>Ties go to the lowest index</strong>, as in <code>torch.argmax</code> and
+    <code>numpy.argmax</code>. Values are compared as numbers, so <code>-0.0</code> and
+    <code>+0.0</code> are equal and tie.
+  </li>
+  <li>
+    <strong>Every environment flips its own coin.</strong> Each \(r_b\) is drawn uniformly from
+    all <code>A</code> actions, the greedy one included, as in DQN: the greedy action is taken with
+    probability \(1 - \varepsilon + \varepsilon / A\). Use <code>random_actions</code> as given.
+    (CleanRL and Stable-Baselines3 flip a single coin for the whole batch of environments; one
+    coin per environment, as here and in Tianshou, keeps each environment's exploration
+    independent.)
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>A</code> = 3 and <code>epsilon</code> = 0.5:
+</p>
+
+\[
+Q = \begin{bmatrix} 0.5 & 2 & -1 \\ 3 & -2 & 3 \\ 1 & 4 & 0 \\ -3 & -1.5 & -1.5 \end{bmatrix}
+\]
+
+<pre>
+uniforms       = [0.9, 0.7, 0.1, 0.5]
+random_actions = [0, 1, 2, 0]
+actions        = [1, 0, 2, 1]
+</pre>
+
+<p>
+  Rows 0 and 1 act greedily (0.9 and 0.7 are not below 0.5); row 1 ties between actions 0 and 2,
+  and 0 wins. Row 2 explores (0.1 &lt; 0.5) and takes its random action 2, although its greedy
+  action is 1. Row 3's uniform equals <code>epsilon</code> exactly, so it acts greedily, and its
+  tie between actions 1 and 2 goes to 1.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 4,194,304, 1 &le; <code>A</code> &le; 4,096 and <code>B</code> &times; <code>A</code> &le; 67,108,864</li>
+  <li><code>q_values</code> is float32 and finite (no NaN or infinity)</li>
+  <li><code>uniforms</code> is float32 in [0, 1); <code>random_actions</code> is int32 in [0, <code>A</code>)</li>
+  <li>0 &le; <code>epsilon</code> &le; 1, exactly representable in float32</li>
+  <li>Performance is measured with <code>B</code> = 3,000,000, <code>A</code> = 18, <code>epsilon</code> = 0.5</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1312.5602">Playing Atari with Deep Reinforcement Learning, Mnih et al. (2013)</a></li>
+  <li><a href="https://www.nature.com/articles/nature14236">Human-level control through deep reinforcement learning, Mnih et al. (2015)</a>: \(\varepsilon\) annealed linearly from 1.0 to 0.1 over the first million frames</li>
+  <li><a href="https://arxiv.org/abs/1803.00933">Distributed Prioritized Experience Replay (Ape-X), Horgan et al. (2018)</a>: hundreds of actors, each with its own fixed \(\varepsilon\)</li>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton and Barto (2018)</a>, Section 2.2</li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/dqn_atari.py">CleanRL's <code>dqn_atari.py</code></a>: the linear \(\varepsilon\) schedule and the acting step</li>
+</ul>

@@ -1,0 +1,213 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does each weight depend on?</summary>
+  <p>
+    The log-likelihood \(\ell_b\) is a reduction over the <code>D</code> numbers of row
+    <code>b</code>, and \(V_b\) a reduction over its <code>M</code> Q-values. In AWR the weight
+    depends only on row <code>b</code> too. In AWAC it does not: \(w_b\) needs the max and the
+    sum of \(\exp(A / \beta)\) over the <em>whole batch</em>, which are known only after every row
+    has been read.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the loss does not need the weights</summary>
+  <p>
+    With \(x_b = A_b / \beta\) and any shift \(m\), the AWAC loss is
+    \(-\frac{1}{B}\sum_b w_b \ell_b = -\sum_b e^{x_b - m} \ell_b \big/ \sum_b e^{x_b - m}\): a
+    ratio of two sums, both of which can be accumulated in the same pass that computes
+    \(\ell_b\) and \(x_b\).
+  </p>
+</details>
+<details>
+  <summary>Hint 3: merging partial softmaxes</summary>
+  <p>
+    Give each block of rows its own max \(m_k\) and sums \(s_k = \sum e^{x - m_k}\),
+    \(t_k = \sum e^{x - m_k}\ell\). Two such partials merge exactly by rescaling both to the
+    larger max: \(m = \max(m_1, m_2)\), \(s = s_1 e^{m_1 - m} + s_2 e^{m_2 - m}\), and the same for
+    \(t\). The merge is associative, so blocks can work independently and combine in any order,
+    the trick behind online softmax and FlashAttention.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: count the bytes</summary>
+  <p>
+    Every input that the chosen mode uses has to be read once and every weight written once.
+    How many bytes is that for the performance test, and how long does it take at your GPU's
+    memory bandwidth? Each extra pass over the <code>[B, D]</code> tensors costs as much again.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference takes 12&ndash;18 ms (it is sensitive to other work on the GPU), and a profile
+  shows that most of it (10&ndash;11 ms) is one call: <code>torch.softmax(adv / beta, dim=0)</code>
+  on a single row of 1,048,576 float64 values.
+  PyTorch's softmax kernel parallelizes over rows, giving each row one thread block, so the whole
+  batch is normalized by one of the RTX 4090's 128 SMs. This is exactly how rlkit writes it, and
+  it is harmless at rlkit's batch size of 1,024. The remaining 2&ndash;3 ms are about twenty
+  float64 kernels over the <code>[B, D]</code> tensors (conversions, subtraction, exp,
+  division, square, sums), each moving 64&ndash;200 MB. Even that part alone is ten times slower
+  than the whole CUDA solution below.
+</p>
+<p>
+  The floor is set by memory. Mode 1 must read <code>mean</code>, <code>log_std</code> and
+  <code>actions</code> (\(3 \times 4BD\) bytes), <code>q_pi</code> (\(4BM\)) and
+  <code>q_data</code> (\(4B\)), and write <code>weights</code> (\(4B\)). That is 143 MB for the
+  performance test (<code>returns</code> and <code>values</code> are not needed), or
+  <strong>0.14 ms</strong> at the RTX 4090's ~1,000 GB/s. The arithmetic (one exp per element,
+  a few per row) is negligible next to that, so everything comes down to touching each byte
+  once.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, fewer passes, and a multi-block softmax (PyTorch)</h3>
+<p>
+  Compute in float32 and in place: \((a - \mu) / e^{\log\sigma}\), then
+  <code>addcmul</code> for \(\tfrac12 z^2 + \log\sigma\) and one row sum give the negative
+  log-likelihood in five kernels over the <code>[B, D]</code> tensors. For AWAC, replace
+  <code>torch.softmax</code> on the long row with its parts: <code>x.max()</code>,
+  <code>exp_</code>, <code>x.sum()</code>. Each of these is a multi-block reduction over the
+  whole GPU, and the max and sum stay on the device as 0-d tensors, so there is no host
+  synchronization. The loss is then a single <code>torch.dot</code>. This is
+  <code>solution.pytorch.py</code>, about 30&times; faster than the reference. Its five kernels
+  still read or write a 32 MB <code>[B, D]</code> tensor thirteen times, where reading each
+  of the three once would do. <code>torch.compile</code> did not
+  help here: with dynamic shapes it was slower than this eager version.
+</p>
+
+<h3>2. One pass over the inputs (CUDA)</h3>
+<p>
+  Fuse everything per row. In <code>solution.cu</code> one thread reads the row's
+  <code>D</code> means, log-stds and actions, computes \(\ell_b\) in registers, averages the row
+  of <code>q_pi</code>, and forms \(x_b = A_b / \beta\):
+</p>
+<ul>
+  <li>
+    <strong>AWR</strong> needs nothing global: write \(w_b = \exp(\min(x_b, \log w_{\max}))\)
+    straight away and accumulate \(\sum w_b \ell_b\) per block. A second kernel, a single
+    block, adds the block sums and divides by \(-B\).
+  </li>
+  <li>
+    <strong>AWAC</strong> cannot write \(w_b\) yet. Store the logit \(x_b\) in the
+    <code>weights</code> buffer, used as scratch, and keep a partial \((m, s, t)\) per block
+    (Hint 3). The single-block kernel merges the partials into the global max \(g\), \(S = \sum
+    e^{x - g}\) and \(T = \sum e^{x - g} \ell\), and writes the loss \(-T / S\) (Hint 2). A last
+    elementwise pass turns logits into weights in place, \(w_b = e^{x_b - g} \cdot (B / S)\),
+    touching only 8 MB.
+  </li>
+</ul>
+<p>
+  So the inputs are read exactly once. The only extra traffic is 8 MB to write and then rescale
+  the logits, which costs less than re-reading <code>q_pi</code> or storing \(\ell_b\) for a
+  second pass. A textbook two-phase softmax would compute the global max first, then the sums.
+  The rescaled merge, the online normalizer of
+  <a href="https://arxiv.org/abs/1805.02867">Milakov and Gimelshein (2018)</a>, removes that
+  dependency.
+</p>
+<p>
+  <code>solution.cu</code> gives each thread a few rows (a grid-stride loop over 1,024 blocks of
+  256 threads, so four rows each for the performance test) and keeps a running \((m, s, t)\)
+  updated with a single exp per row: either the new value becomes the max and the sums are
+  rescaled down to it, or it is added below the max. In AWR \(m\) stays 0, so the same merge
+  code just adds. It merges partials with <code>__shfl_down_sync</code> inside a warp and through
+  shared memory across warps, and stores one partial per block in a <code>__device__</code>
+  array, so there is no <code>cudaMalloc</code> per call. In AWAC a thread left without rows
+  keeps the empty partial \((-\infty, 0, 0)\), and the merge returns early when both maxima are
+  \(-\infty\), where \(e^{-\infty - (-\infty)}\) would give NaN. Reading a row element by
+  element looks uncoalesced, but a warp's 32 rows are 1 KB of contiguous memory: the first
+  column fetches the cache lines and the other seven hit L1. <code>float4</code> loads measured
+  no faster. The main pass runs within 10&ndash;15% of the bandwidth floor. The two small
+  kernels and the launch overhead make up the rest.
+</p>
+
+<h3>3. Let the compiler fuse it (JAX)</h3>
+<p>
+  Written naively, with <code>jax.nn.softmax</code> for the batch normalization (it subtracts
+  the max) and <code>jax.lax.stop_gradient</code> on the weights as a training step would need,
+  XLA fuses the elementwise math into two row reductions plus a handful of tiny batch
+  reductions. It reads the inputs about once, without a single hand-written kernel. Because
+  <code>mode</code> is a static argument, each compiled version contains only one branch.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test (mode 1), measured on an RTX 4090 that other jobs
+  were also using; typical values over a few runs:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, single-row <code>torch.softmax</code>; 12&ndash;18 ms across runs)</td><td>14.9 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: float32, in-place ops, multi-block max and sum</td><td>0.48 ms</td><td>31&times;</td></tr>
+    <tr><td>JAX: XLA-fused expressions</td><td>0.30 ms</td><td>49&times;</td></tr>
+    <tr><td>CUDA: grid-stride rows, online softmax, merge, rescale</td><td>0.20 ms</td><td>74&times;</td></tr>
+    <tr><td>Bandwidth floor (143 MB at ~1,000 GB/s)</td><td>0.14 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  <code>solution.cu</code> is the fastest, at 0.20 ms against the 0.14 ms floor. Its main pass
+  is close to the floor; the rest is the two small kernels (combine and rescale) and the
+  overhead of three launches, which are not negligible in a call this short.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Overflow.</strong> <code>exp</code> overflows float32 above 88.7, and \(A / \beta\)
+    easily reaches thousands with a small temperature. In AWR, clip the exponent instead of the
+    result: \(\exp(\min(x, \log w_{\max}))\) has the same value and is never infinite. In AWAC,
+    subtract the batch max before exponentiating. Without it, one large advantage gives
+    \(\infty / \infty\), and a batch of very negative ones underflows every term to give
+    \(0 / 0\). Clamping \(x\) at some constant instead flattens all the samples above it.
+  </li>
+  <li>
+    <strong>The true max, over every row.</strong> Softmax is shift-invariant, so a wrong shift
+    goes unnoticed until some logit sits more than 88.7 above it. Two common ways to get there:
+    a max reduction that skips rows (a grid rounded down, a forgotten tail block), and the CUDA
+    idiom <code>atomicMax((int*)&amp;m, __float_as_int(x))</code>, which orders floats correctly
+    only when they are non-negative. On an all-negative batch it returns the <em>minimum</em>;
+    initialized at 0, it returns 0, which is no shift at all, so a very negative batch underflows
+    as above. Two tests target these bugs: one puts a far larger logit alone in the last row, the
+    other makes every logit negative and spreads them over more than 88.7.
+  </li>
+  <li>
+    <strong>Clip the weight, not the advantage.</strong> \(\min(e^{A/\beta}, w_{\max})\) is not
+    \(e^{\min(A, w_{\max})/\beta}\) or \(e^{\min(A/\beta, w_{\max})}\). Use the clipped weight in
+    the loss too: an unclipped one makes the loss infinite.
+  </li>
+  <li>
+    <strong>AWAC's factor \(B\).</strong> rlkit multiplies the batch softmax by
+    <code>len(weights)</code>, so the weights average to 1 and equal advantages reduce exactly to
+    behavior cloning. Without it, the loss shrinks by the batch size and the learning rate means
+    something else at every batch size.
+  </li>
+  <li>
+    <strong>The full log-density.</strong> \(-\log\sigma\) is not a constant: it is what pulls
+    the standard deviation towards the data. Dropping \(-\tfrac12\log 2\pi\) leaves the gradient
+    unchanged but the loss value wrong. The log-likelihood is a sum over action dimensions, not
+    a mean.
+  </li>
+  <li>
+    <strong>Which advantage.</strong> AWR uses returns minus values; AWAC uses Q at the dataset
+    action minus the mean of Q over the policy samples (not their max, not the first one).
+    AWAC's softmax runs over the batch dimension, not over the <code>M</code> samples.
+  </li>
+  <li>
+    <strong>The weights are constants.</strong> In training they are detached (rlkit:
+    <code>weights.detach()</code>). Otherwise backpropagation also differentiates the weights:
+    into the critic that produced the advantages and, in AWAC, through the batch softmax. That
+    optimizes a different objective.
+  </li>
+  <li>
+    <strong>Precision.</strong> A weight's relative error is the absolute error of its
+    exponent. In float32, \(x\) near 5,000 has an ulp of 5e-4, so
+    <code>exp(x - logsumexp(x))</code> is only that accurate, while \(x_b - \max x\) is exact for
+    the top sample. The tests keep \(|A / \beta|\) to a few hundred or exactly representable
+    (multiples of a power of two), so both forms pass.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> <code>torch.softmax</code> on one long row runs on one
+    SM. Calling <code>.item()</code> on the max or the sum forces a host synchronization. A
+    <code>cudaMalloc</code> on every call for the per-block partials costs more than the kernels.
+  </li>
+</ul>

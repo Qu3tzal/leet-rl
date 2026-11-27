@@ -1,0 +1,126 @@
+<p>
+  Compute the conservative penalty of CQL(H), the regularizer that makes Conservative Q-Learning
+  work offline. A critic trained only on a fixed dataset overestimates actions the dataset never
+  tried, and the policy learns to exploit exactly those errors. CQL adds a term to the critic's
+  TD loss that pushes down a soft maximum of Q over <em>all</em> actions and pushes up Q at the
+  dataset's actions. With continuous actions, that soft maximum
+  \(\log \int \exp Q(s, a)\, da\) is estimated by importance sampling, from uniformly random
+  actions and from the current SAC policy. The critic has already been evaluated at all of these
+  actions. Your job is the reduction that turns those Q values into the penalty, once per critic
+  per gradient step.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(q_rand, q_curr, log_pi_curr, q_next, log_pi_next, q_data, penalty, action_dim, temperature, alpha, B, M)</code> with the signature unchanged</li>
+  <li>Write the penalty, a single number, into <code>penalty</code> (shape <code>[1]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The batch holds <code>B</code> transitions \((s_b, a_b, s'_b)\) from the dataset. The inputs are
+  row-major <code>[B, M]</code> arrays, except <code>q_data</code>, which is <code>[B]</code>. With
+  \(D\) = <code>action_dim</code> and \(j = 0, \dots, M-1\):
+</p>
+<ul>
+  <li><code>q_rand[b, j]</code> \(= Q(s_b, u_j)\) with \(u_j\) uniform on \([-1, 1]^D\), whose density is \(0.5^D\)</li>
+  <li><code>q_curr[b, j]</code> \(= Q(s_b, a_j)\) with \(a_j \sim \pi(\cdot \mid s_b)\), and <code>log_pi_curr[b, j]</code> \(= \log \pi(a_j \mid s_b)\)</li>
+  <li><code>q_next[b, j]</code> \(= Q(s_b, a'_j)\) with \(a'_j \sim \pi(\cdot \mid s'_b)\), and <code>log_pi_next[b, j]</code> \(= \log \pi(a'_j \mid s'_b)\). The actions come from the next state, but they are scored at the <em>current</em> state \(s_b\), as in the official implementation</li>
+  <li><code>q_data[b]</code> \(= Q(s_b, a_b)\), the dataset action</li>
+</ul>
+<p>
+  Each sample's importance-weighted score is its Q value minus the log density of the proposal
+  that drew it, so row \(b\) has \(3M\) scores, the three sources side by side:
+</p>
+
+\[
+x_{b,k} = \begin{cases}
+q^{\text{rand}}_{b,k} - \log\!\big(0.5^D\big) = q^{\text{rand}}_{b,k} + D \ln 2 & 0 \le k \lt M \\
+q^{\text{curr}}_{b,k-M} - \log \pi^{\text{curr}}_{b,k-M} & M \le k \lt 2M \\
+q^{\text{next}}_{b,k-2M} - \log \pi^{\text{next}}_{b,k-2M} & 2M \le k \lt 3M
+\end{cases}
+\]
+
+<p>
+  With temperature \(\tau\) = <code>temperature</code> and weight \(\alpha\) = <code>alpha</code>:
+</p>
+
+\[
+\text{penalty} = \alpha \left( \frac{1}{B} \sum_{b=0}^{B-1} \tau \log \sum_{k=0}^{3M-1}
+\exp\!\left( \frac{x_{b,k}}{\tau} \right) \;-\; \frac{1}{B} \sum_{b=0}^{B-1} q^{\text{data}}_b \right)
+\]
+
+<ul>
+  <li>
+    The temperature divides every score, the log densities included, and multiplies the
+    log-sum-exp. The data term is not scaled by \(\tau\). At \(\tau = 1\) the first term is the
+    plain log-sum-exp.
+  </li>
+  <li>
+    There is no \(1 / (3M)\) inside the logarithm. The paper's Appendix F writes the estimator as
+    an average over the samples, but the official implementation sums them. That only shifts the
+    penalty by the constant \(\alpha \tau \log 3M\), which does not change the gradients. Follow
+    the implementation.
+  </li>
+  <li>
+    Logarithms are natural. The order of the three sources does not matter.
+  </li>
+  <li>
+    Scores divided by \(\tau\) reach about \(\pm 10^5\), far past where \(\exp\) overflows
+    (88.7 in float32, 709.8 in float64) or underflows to 0, so compute the log-sum-exp stably.
+  </li>
+  <li>
+    CQL's Lagrangian variant multiplies this penalty, minus a target gap, by a learned
+    \(\alpha'\). That outer step is not part of this challenge.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>M</code> = 2, <code>action_dim</code> = 2,
+  <code>temperature</code> = 0.5 and <code>alpha</code> = 2:
+</p>
+
+\[
+\text{q_rand} = \begin{bmatrix} 1 & -1 \\ 0.5 & 0 \end{bmatrix}, \quad
+\text{q_curr} = \begin{bmatrix} 2 & 1.5 \\ 1 & 3 \end{bmatrix}, \quad
+\text{log_pi_curr} = \begin{bmatrix} 0.5 & -0.5 \\ 1 & 2 \end{bmatrix}
+\]
+
+\[
+\text{q_next} = \begin{bmatrix} 1 & 2.5 \\ 0 & -2 \end{bmatrix}, \quad
+\text{log_pi_next} = \begin{bmatrix} -1 & 1 \\ 0 & 0.5 \end{bmatrix}, \quad
+\text{q_data} = \begin{bmatrix} 1.5 & 2 \end{bmatrix}
+\]
+
+<p>
+  The random actions' scores gain \(2 \ln 2 = 1.386294\), so the scores and the soft maxima
+  \(\tau \log \sum_k \exp(x_{b,k} / \tau)\) of the two rows are:
+</p>
+<pre>
+row 0: [2.386294, 0.386294,  1.5, 2.0,  2.0, 1.5]   -> 2.798762
+row 1: [1.886294, 1.386294,  0.0, 1.0,  0.0, -2.5]  -> 2.116243
+</pre>
+<p>
+  Their mean is 2.457503 and the mean of <code>q_data</code> is 1.75, so
+</p>
+<pre>
+penalty = [1.415005]
+</pre>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 262,144, 1 &le; <code>M</code> &le; 1,024 and <code>B</code> &times; <code>M</code> &le; 16,777,216</li>
+  <li>1 &le; <code>action_dim</code> &le; 64, 0.1 &le; <code>temperature</code> &le; 10 and 0 &le; <code>alpha</code> &le; 100</li>
+  <li>All tensors are float32, with |Q| &le; 10,000 and |log &pi;| &le; 100</li>
+  <li>Performance is measured with <code>B</code> = 262,144, <code>M</code> = 64, <code>action_dim</code> = 6, <code>temperature</code> = 1, <code>alpha</code> = 5</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/2006.04779">Conservative Q-Learning for Offline Reinforcement Learning, Kumar et al. (2020)</a>: CQL(H) in Section 3.2, the importance-sampled estimator in Appendix F</li>
+  <li><a href="https://arxiv.org/abs/1801.01290">Soft Actor-Critic, Haarnoja et al. (2018)</a>: the policy and critics CQL is built on</li>
+  <li><a href="https://github.com/aviralkumar2907/CQL">The official CQL implementation</a>: <code>d4rl/rlkit/torch/sac/cql.py</code>, the <code>min_q_version == 3</code> branch</li>
+  <li><a href="https://github.com/corl-team/CORL">CORL</a>: a single-file CQL in <code>algorithms/offline/cql.py</code> (<code>cql_importance_sample</code>)</li>
+</ul>

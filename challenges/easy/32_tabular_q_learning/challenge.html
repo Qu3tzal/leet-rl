@@ -1,0 +1,122 @@
+<p>
+  Run Watkins' Q-learning for a population of independent tabular agents. Q-learning learns the
+  optimal action-value function \(Q^*(s, a)\) straight from transitions and needs no explicit
+  policy: the agent acts (epsilon-)greedily with respect to its current table. It is the root of
+  the value-based branch of RL. DQN replaces the table with a neural network and adds a target
+  network to stabilize the bootstrapped targets, and Double Q-learning learns two estimates and
+  crosses them to remove the overestimation that the max introduces. Here the update below
+  <em>is</em> the whole training loop. Each of <code>N</code> agents (a population of gridworld
+  learners, or the seeds of a hyperparameter sweep) applies it to its own table once per
+  environment step, for <code>T</code> steps of its own transitions.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(Q, states, actions, rewards, next_states, dones, alpha, gamma, T, N, S, A)</code> with the signature unchanged</li>
+  <li><code>Q</code> of shape <code>[N, S, A]</code> is updated in place: on entry it holds every agent's initial table, on exit the tables after all <code>T</code> updates. Entries that no transition updates keep their values</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>Q[n, s, a]</code> is agent <code>n</code>'s estimate of the return of action <code>a</code>
+  in state <code>s</code>. The transitions are time-major: element <code>[t, n]</code> of
+  <code>states</code>, <code>actions</code>, <code>rewards</code>, <code>next_states</code> and
+  <code>dones</code> is the <code>t</code>-th transition \((s_t, a_t, r_t, s'_t, d_t)\) of agent
+  <code>n</code>. For \(t = 0, 1, \dots, T-1\) in order, every agent \(n\) updates its own table
+  \(Q_n\):
+</p>
+
+\[
+y_t = r_t + \gamma \, (1 - d_t) \max_{a'} Q_n[s'_t, a']
+\]
+
+\[
+Q_n[s_t, a_t] \leftarrow Q_n[s_t, a_t] + \alpha \left( y_t - Q_n[s_t, a_t] \right)
+\]
+
+<ul>
+  <li>
+    <strong>Updates are sequential within an agent.</strong> Step \(t\) sees the table as left by
+    steps \(0, \dots, t-1\) of the same agent, so a transition can read an entry that an earlier
+    one wrote, including at the very previous step.
+  </li>
+  <li>
+    <strong>Within a step, read before you write.</strong> The target \(y_t\) and
+    \(Q_n[s_t, a_t]\) on the right-hand side are both taken from the table before this step's
+    update. When \(s'_t = s_t\) (a self-loop), the max includes the old value of
+    \(Q_n[s_t, a_t]\); the next step sees the new one.
+  </li>
+  <li>
+    <strong><code>dones[t, n] = 1</code> means \(s'_t\) is terminal:</strong> the target is just
+    \(r_t\), with no bootstrap (the reward is still counted). <code>next_states[t, n]</code> is
+    then still a valid index, but it must be ignored. There is no separate truncation flag: a
+    transition cut by a time limit has <code>dones</code> = 0 and its real next state.
+  </li>
+  <li>
+    The transitions need not chain: <code>states[t + 1, n]</code> is not necessarily
+    <code>next_states[t, n]</code> (after a reset, or when replaying stored transitions). Always
+    bootstrap from <code>next_states</code>.
+  </li>
+  <li>
+    The max runs over all <code>A</code> actions of row \(s'_t\). Agents are independent: agent
+    <code>n</code> only reads and writes <code>Q[n]</code>.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>N</code> = 2 agents, <code>S</code> = 3 states, <code>A</code> = 2 actions,
+  <code>T</code> = 3, <code>alpha</code> = 0.5 and <code>gamma</code> = 0.5. Each table is shown
+  with one row per state and one column per action:
+</p>
+
+\[
+Q_0 = \begin{bmatrix} 0.5 & 0 \\ 0 & 2 \\ 0 & 0 \end{bmatrix}, \quad
+Q_1 = \begin{bmatrix} 0 & 0 \\ 4 & 0 \\ 0 & -2 \end{bmatrix}
+\]
+
+\[
+\text{states} = \begin{bmatrix} 0 & 1 \\ 1 & 1 \\ 0 & 2 \end{bmatrix}, \quad
+\text{actions} = \begin{bmatrix} 1 & 0 \\ 1 & 0 \\ 1 & 1 \end{bmatrix}, \quad
+\text{rewards} = \begin{bmatrix} 1 & 0 \\ -1 & 0 \\ 2 & 1 \end{bmatrix}, \quad
+\text{next_states} = \begin{bmatrix} 1 & 1 \\ 0 & 1 \\ 1 & 1 \end{bmatrix}, \quad
+\text{dones} = \begin{bmatrix} 0 & 0 \\ 0 & 0 \\ 1 & 1 \end{bmatrix}
+\]
+
+<p>Final tables:</p>
+
+\[
+Q_0 = \begin{bmatrix} 0.5 & 1.5 \\ 0 & 0.75 \\ 0 & 0 \end{bmatrix}, \quad
+Q_1 = \begin{bmatrix} 0 & 0 \\ 2.25 & 0 \\ 0 & -0.5 \end{bmatrix}
+\]
+
+<p>
+  Agent 0: at \(t = 0\), \(Q_0[0, 1] = 0 + 0.5\,(1 + 0.5 \cdot 2 - 0) = 1\). At \(t = 1\) the
+  max over row 0 must see that new entry, \(\max(0.5, 1) = 1\) rather than the initial 0.5:
+  \(Q_0[1, 1] = 2 + 0.5\,(-1 + 0.5 \cdot 1 - 2) = 0.75\).
+  At \(t = 2\) the transition is terminal, so row 1 is ignored:
+  \(Q_0[0, 1] = 1 + 0.5\,(2 - 1) = 1.5\).
+  Agent 1 takes the self-loop \((1, 0) \to 1\) twice: \(Q_1[1, 0] = 4 + 0.5\,(0.5 \cdot 4 - 4) = 3\),
+  then \(3 + 0.5\,(0.5 \cdot 3 - 3) = 2.25\). Its terminal step gives
+  \(Q_1[2, 1] = -2 + 0.5\,(1 + 2) = -0.5\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 16,384, 1 &le; <code>T</code> &le; 8,192 and <code>T</code> &times; <code>N</code> &le; 16,777,216</li>
+  <li>1 &le; <code>S</code> &le; 256 and 1 &le; <code>A</code> &le; 8, so one table holds at most 2,048 entries</li>
+  <li>0 &lt; <code>alpha</code> &le; 1 and 0 &le; <code>gamma</code> &le; 1</li>
+  <li>0 &le; <code>states</code>, <code>next_states</code> &lt; <code>S</code> and 0 &le; <code>actions</code> &lt; <code>A</code>, all int32; <code>dones</code> is uint8 (0 or 1)</li>
+  <li><code>Q</code> and <code>rewards</code> are float32</li>
+  <li>Performance is measured with <code>N</code> = 4,096, <code>S</code> = 128, <code>A</code> = 4, <code>T</code> = 1,024, <code>alpha</code> = 0.1, <code>gamma</code> = 0.99</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://link.springer.com/article/10.1007/BF00992698">Q-learning, Watkins and Dayan, Machine Learning 8 (1992)</a></li>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton and Barto (2018), section 6.5</a></li>
+  <li><a href="https://arxiv.org/abs/1312.5602">Playing Atari with Deep Reinforcement Learning, Mnih et al. (2013)</a>, the step from the table to DQN</li>
+  <li><a href="https://arxiv.org/abs/1509.06461">Deep Reinforcement Learning with Double Q-learning, van Hasselt et al. (2015)</a></li>
+  <li><a href="https://github.com/luchris429/purejaxrl">PureJaxRL</a>: training whole populations of agents in parallel on one GPU with <code>vmap</code></li>
+</ul>

@@ -1,0 +1,206 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does a row of the gradient depend on?</summary>
+  <p>
+    Write the gradient out. Apart from the logit \(z_j\) itself, element \((b, j)\) needs only a
+    handful of per-row scalars: the row max, \(\log \sum_k e^{z_k}\), the entropy \(H_b\), the
+    ratio \(r_b\) and whether row \(b\) is clipped. Once you have them,
+    \(p_j (G + c(\log p_j + H)) - G [j = a]\) is a purely elementwise expression.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the passes over memory</summary>
+  <p>
+    The performance test's logits are 256 MB, and so is the gradient. Autograd writes
+    <code>log_softmax</code>, its <code>exp</code>, their product, and in the backward one
+    gradient tensor per operation, each a full [B, A] tensor written and read back. How many
+    bytes per element does the whole problem really need?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: a row fits on-chip</summary>
+  <p>
+    1,024 floats is 4 KB, which is 32 registers per lane of a single warp. Load the row once, reduce
+    it twice from registers (the max, then the sum of \(e^{z - m}\) and of \(e^{z - m}(z - m)\),
+    which gives the entropy), compute the row's scalars, and write the gradient. Nothing of size
+    [B, A] is ever materialized except the output.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: stay in log space</summary>
+  <p>
+    Subtract the row max before exponentiating, take \(\log p_j = (z_j - m) - \log s\) rather than
+    \(\log(\text{softmax})\), and compute the ratio as \(\exp(\log p_a - \text{old})\). Probabilities
+    underflow to 0 in float32 long before log-probabilities become a problem.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition differentiated by autograd in float64. Its forward converts the
+  logits to doubles and writes <code>log_softmax</code>, its <code>exp</code> and their product.
+  Its backward then reads those saved tensors back and writes one [B, A] gradient per operation:
+  through the product, the <code>exp</code>, the <code>gather</code> (a scatter into a zero
+  tensor), and the <code>log_softmax</code>. At 8 bytes per element, that is roughly 240 bytes
+  of memory traffic per logit, about 16 GB for the performance test. Running the same autograd
+  graph in float32 halves that but does not change its shape.
+</p>
+<p>
+  The problem itself only needs to read each logit once and write each gradient element once:
+  65,536 &times; 1,024 &times; (4 + 4) bytes = 537 MB, plus 0.8 MB for the per-row vectors. At the
+  RTX 4090's ~1,000 GB/s that is a <strong>0.54 ms</strong> floor, and a plain device-to-device
+  copy of the same bytes takes about 0.58 ms on this GPU. The arithmetic (two <code>exp</code>
+  and about 15 flops per element, so ~1.3 GFLOP) would take ~0.02 ms at 80 TFLOP/s. The kernel
+  is memory-bound, and the only goal is one read and one write.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Derive the gradient by hand</h3>
+<p>
+  Everything is in the statement's gradient formula: per row, compute \(\log p\), \(p\), \(H\),
+  \(r\) and \(G\) (zero for clipped rows), then
+  \(\big(p_j (G + c(\log p_j + H)) - G [j = a]\big) / B\). This alone removes the backward graph:
+  no saved activations and no per-operation gradient tensors. In eager PyTorch, though, each
+  operation is still its own kernel and its own [B, A] temporary. The function in
+  <code>solution.pytorch.py</code>, run without <code>torch.compile</code>, takes about 7.6 ms
+  (about 3.9 ms if rewritten with in-place ops, <code>out=</code> buffers,
+  <code>torch.linalg.vecdot</code> for the entropy and <code>scatter_add_</code> for the one-hot
+  term). That is better than float32 autograd (8.6 ms), but still 7 to 13 times the memory
+  traffic of the floor.
+</p>
+
+<h3>2. Let the compiler keep the row on-chip (PyTorch)</h3>
+<p>
+  <code>solution.pytorch.py</code> wraps those formulas in <code>torch.compile</code>. Because
+  every operation is per-row and a row of 1,024 floats fits in registers, Inductor fuses the whole
+  function into a single <em>persistent reduction</em>. Each program loads its row once, reduces
+  the max, the sum and the entropy over registers, and writes the gradient straight into
+  <code>grad_logits</code>. A second, tiny kernel sums the per-row losses. That runs within about
+  15% of a plain copy of the same bytes, 24&times; faster than the reference.
+</p>
+<p>
+  The hand-derived gradient is what makes this possible. Compiling the <em>autograd</em> version
+  produces separate forward and backward graphs, and the forward must save [B, A] intermediates
+  to memory for the backward to read: 2.2&ndash;2.9 ms, four times slower than compiling the
+  analytic version. JAX (<code>solution.jax.py</code>) compiles <code>value_and_grad</code> as one
+  program and gets about 2.5 ms. Even the analytic formulas in JAX take about 2 ms, because XLA
+  emits the row's max, sum and elementwise stages as separate fusions. Two practical details: the
+  solution specializes each shape (<code>dynamic=False</code>), since a dynamic-shape kernel is
+  ~50% slower here, and it raises Dynamo's recompile limit, because the default of 8 shapes would
+  send the performance test back to eager mode after the functional tests.
+</p>
+
+<h3>3. Write the single-pass kernel yourself (CUDA)</h3>
+<p>
+  <code>solution.cu</code> is the same algorithm with explicit control. It gives each row to one
+  warp. Lane \(l\) keeps elements \(l, l + 32, \dots\) in a register array whose length
+  \(K = \lceil A / 32 \rceil\) (rounded up to a power of two) is a template parameter, so the
+  array stays in registers. Every warp-wide load and store moves one contiguous 128-byte segment,
+  and the two reductions are five <code>__shfl_xor_sync</code> steps each, with no shared memory
+  and no <code>__syncthreads</code>.
+</p>
+<p>
+  Register slots past the end of the row hold \(-\infty\), which leaves the max unchanged. The
+  second loop skips them: \(e^{-\infty} = 0\) would add nothing to the sum, but
+  \(0 \cdot (-\infty)\) is NaN, and the entropy needs \(e^{z - m}(z - m)\). That loop accumulates
+  both \(s = \sum e^{z - m}\) and \(t = \sum e^{z - m}(z - m)\) from registers, so the entropy
+  \(H = \log s - t / s\) comes out of the same pass as \(s\). The taken action's logit is re-read
+  from memory (a cache hit), because indexing the register array with the runtime value
+  <code>a</code> would force the whole array into local memory. The loss goes through one
+  <code>atomicAdd</code> per row into a zeroed scalar. That costs nothing measurable, but its last
+  bits vary from run to run; a deterministic kernel would write per-row losses and sum them in a
+  second pass, as the compiled PyTorch solution does. The kernel takes 0.61 ms, against about
+  0.58 ms for a plain copy of the same bytes.
+</p>
+<p>
+  One warp per row suits the performance test's 1,024 actions, but a short row leaves lanes idle:
+  with Atari's 18 actions, 14 of the 32 lanes have nothing to load. Packing several short rows
+  into each warp would put them to work; <code>solution.cu</code> does not do this.
+</p>
+
+<h3>4. When a row does not fit: large vocabularies</h3>
+<p>
+  The single-pass design relies on <code>A</code> &le; 4,096. For LLM policies (vocabularies of
+  32K&ndash;256K tokens), a row no longer fits on-chip, and the kernel streams it instead. It
+  computes the max and the sum with the <em>online softmax</em> recurrence (rescale the running
+  sum whenever the max grows), keeps a running \(\sum e^{z - m}(z - m)\) for the entropy, then
+  makes a second pass to write the gradient (<a href="https://arxiv.org/abs/1805.02867">Milakov
+  &amp; Gimelshein, 2018</a>). Production kernels go one step further and fuse this with the
+  LM-head matmul, so that the logits themselves are never written to memory (see the fused linear
+  cross-entropy of <a href="https://arxiv.org/abs/2410.10989">Liger Kernel</a>).
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 by
+  <code>scripts/validate.py</code>. The GPU is shared, so these are typical values over several
+  validation runs; in one of them, with other work running, the kernels took twice as long.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 autograd)</td><td>16 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: <code>value_and_grad</code> under <code>jit</code></td><td>2.5 ms</td><td>6.5&times;</td></tr>
+    <tr><td>PyTorch: analytic gradient + <code>torch.compile</code></td><td>0.67 ms</td><td>24&times;</td></tr>
+    <tr><td>CUDA: one warp per row, row in registers</td><td>0.61 ms</td><td>27&times;</td></tr>
+    <tr><td>Bandwidth floor (537 MB at ~1,000 GB/s)</td><td>0.54 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  Measured separately on inputs of the same shape (minimum of 25 runs): float32 autograd 8.6 ms, the
+  analytic formulas in eager PyTorch 3.9&ndash;7.6 ms, <code>torch.compile</code> on the autograd
+  version 2.2 ms, the analytic formulas in JAX 2.0 ms, and a plain copy of 256 MB into 256 MB
+  0.59 ms.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The clip is one-sided.</strong> The min keeps the <em>pessimistic</em> term, so
+    gradient stops only when the ratio has already moved in the direction the advantage favors
+    (\(\hat{A} \gt 0, r \gt 1 + \epsilon\) or \(\hat{A} \lt 0, r \lt 1 - \epsilon\)). A row with
+    \(\hat{A} \lt 0\) and \(r \gt 1 + \epsilon\) still gets the full gradient. Zeroing the gradient
+    whenever \(r\) leaves the interval is the classic mistake, and the functional tests whose
+    ratios all lie outside the interval catch it.
+  </li>
+  <li>
+    <strong>Inside the clip range, both terms of the min are equal.</strong> A strict comparison
+    such as <code>r * A &lt; clip(r) * A</code> to decide whether gradient flows silently drops
+    the gradient of every unclipped row. Decide on the clipped condition instead.
+  </li>
+  <li>
+    <strong>The multiplier is \(r\), not \(\operatorname{clip}(r)\) or 1.</strong> The derivative
+    of \(r \hat{A}\) is \(\hat{A} r ([j = a] - p_j)\). Dropping \(r\) gives the vanilla policy
+    gradient; using the clipped ratio is wrong on the pessimistic side.
+  </li>
+  <li>
+    <strong>The entropy gradient is \(-p_j(\log p_j + H)\), not \(-p_j(\log p_j + 1)\).</strong>
+    The second treats the probabilities as free variables and forgets that the softmax keeps them
+    summing to 1. At a uniform policy the correct gradient is exactly zero.
+  </li>
+  <li>
+    <strong>Numerics.</strong> Without the max subtraction, logits near 90 overflow
+    <code>exp</code>, and below about &minus;87 its results are float32 denormals, which lose
+    precision (to a few bits near &minus;100) or flush to zero.
+    <code>log(softmax(z))</code> is \(-\infty\) wherever a probability underflows, and then
+    \(0 \cdot (-\infty)\) puts NaN into the entropy. \(p_a / e^{\text{old}}\) is \(0/0\) for an
+    unlikely action. The tests include logits near &plusmn;100 and very peaked policies.
+  </li>
+  <li>
+    <strong>Means over <code>B</code>,</strong> not over <code>B</code> &times; <code>A</code>, and
+    the entropy is a <em>bonus</em>: it is subtracted from the loss.
+  </li>
+  <li>
+    <strong>Tolerances near saturation.</strong> When \(p_a\) rounds to 1, the true gradient
+    \(G(p_a - 1)\) is tiny but a float32 kernel computes it with an absolute error of about
+    \(6 \cdot 10^{-8} |G|\). That is why the checker's absolute tolerance scales with each row's
+    \(|\hat{A}_b| r_b\) rather than being a fixed number.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> Materializing <code>softmax</code> and
+    <code>log_softmax</code> as [B, A] tensors costs a full pass each. Indexing a register array
+    with a runtime index spills it to local memory. With <code>torch.compile</code>, the
+    recompile limit silently falls back to eager mode, and dynamic shapes are slower than
+    specialized ones.
+  </li>
+</ul>

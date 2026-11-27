@@ -1,0 +1,131 @@
+<p>
+  Compute the natural-gradient direction of a categorical policy: solve
+  \((F + \mu I)\,x = g\) with a fixed number of conjugate gradient (CG) iterations, where \(g\) is
+  the policy gradient, \(F\) the Fisher information matrix of the policy and \(\mu\) =
+  <code>damping</code>. This is the inner loop of the TRPO and natural policy gradient updates.
+  After a rollout, the algorithm computes \(g\), runs about 10 CG iterations to get
+  \(x \approx F^{-1} g\), rescales \(x\) to the edge of the KL trust region and line-searches along
+  it. \(F\) is \(P \times P\) and never formed: CG only needs Fisher-vector products, and each one is
+  a pass over the batch's policy Jacobian, so the products are where nearly all the time goes.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(jac, probs, g, x, damping, iters, B, A, P)</code> with the signature unchanged</li>
+  <li>Write the CG solution into <code>x</code>, of shape <code>[P]</code> (its initial contents are garbage)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The batch has <code>B</code> states, <code>A</code> actions and <code>P</code> policy parameters.
+  <code>jac[b, a, j]</code> is the derivative of the logit of action <code>a</code> in state
+  <code>b</code> with respect to parameter <code>j</code>: \(J_b\) = <code>jac[b]</code> is an
+  \(A \times P\) matrix, stored row-major and contiguous. \(p_b\) = <code>probs[b]</code> is the
+  policy's action distribution in state <code>b</code>, used exactly as given (no renormalization).
+  The Fisher matrix is the average over states of the Fisher of a softmax with respect to its
+  logits, \(\operatorname{diag}(p_b) - p_b p_b^\top\), pulled back through the Jacobian:
+</p>
+
+\[
+F = \frac{1}{B} \sum_{b=0}^{B-1} J_b^\top \left( \operatorname{diag}(p_b) - p_b\, p_b^\top \right) J_b
+\]
+
+<p>
+  It is also the Hessian of the mean KL divergence between the old and the new policy, taken at
+  the current parameters: the quantity TRPO's trust region bounds. A Fisher-vector product needs only two products with each
+  \(J_b\):
+</p>
+
+\[
+u_b = J_b v, \qquad w_b = p_b \odot u_b - p_b \,(p_b^\top u_b), \qquad
+F v = \frac{1}{B} \sum_{b} J_b^\top w_b
+\]
+
+<p>
+  Write \(H = F + \mu I\). CG starts from \(x_0 = 0\), \(r_0 = g\), \(d_0 = g\) and
+  \(\rho_0 = r_0^\top r_0\). For \(k = 0, 1, \dots, \text{iters} - 1\):
+</p>
+<ol>
+  <li>if \(\rho_k \le 10^{-20} \rho_0\) (that is, \(\lVert r_k \rVert \le 10^{-10} \lVert g \rVert\)), stop: the answer is \(x_k\)</li>
+  <li>\(z_k = H d_k\) (one Fisher-vector product, plus \(\mu d_k\))</li>
+  <li>\(\alpha_k = \rho_k / (d_k^\top z_k)\), \(\quad x_{k+1} = x_k + \alpha_k d_k\), \(\quad r_{k+1} = r_k - \alpha_k z_k\)</li>
+  <li>\(\rho_{k+1} = r_{k+1}^\top r_{k+1}\), \(\quad d_{k+1} = r_{k+1} + (\rho_{k+1} / \rho_k)\, d_k\)</li>
+</ol>
+<p>
+  The answer is \(x_{\text{iters}}\), unless CG stopped earlier. This is the conjugate gradient
+  recurrence of Hestenes and Stiefel, as implemented for TRPO in Spinning Up and OpenAI Baselines:
+  the residual is updated recursively, never recomputed as \(g - Hx\), so each iteration costs
+  exactly one Fisher-vector product. CG is
+  deliberately <em>truncated</em>. Ten iterations do not solve the system, and the answer after
+  exactly <code>iters</code> iterations is what is checked, not \(H^{-1} g\).
+</p>
+<p>
+  The stopping rule is the relative tolerance of <code>scipy.sparse.linalg.cg(rtol=1e-10)</code>
+  and <code>jax.scipy.sparse.linalg.cg(tol=1e-10)</code>. A zero gradient stops at once with
+  \(x = 0\). The rule matters in float32: once the system is solved (for example \(F = 0\), when
+  every state's policy is deterministic), the recursively updated residual keeps shrinking by about
+  \(10^{-7}\) per iteration and underflows within a few iterations, until \(d_k^\top z_k\)
+  rounds to 0 and \(\alpha_k\) divides by zero. The threshold sits far below float32 noise, so stopping an iteration
+  earlier or later than the reference changes \(x\) by much less than the tolerance.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>A</code> = 2, <code>P</code> = 3, <code>damping</code> = 0.5,
+  <code>iters</code> = 2 and
+</p>
+
+\[
+J_0 = \begin{bmatrix} 1 & 0 & 1 \\ 0 & 1 & 1 \end{bmatrix}, \quad
+J_1 = \begin{bmatrix} 2 & 0 & 0 \\ 0 & 0 & 0 \end{bmatrix}, \quad
+\text{probs} = \begin{bmatrix} 0.5 & 0.5 \\ 0.75 & 0.25 \end{bmatrix}, \quad
+g = \begin{bmatrix} 1 \\ 1 \\ 1 \end{bmatrix}
+\]
+
+<p>the output is</p>
+<pre>
+x = [1.2394366, 1.9154930, 1.9154930]
+</pre>
+<p>
+  With two actions, \(\operatorname{diag}(p) - p p^\top = p_0 p_1 \begin{bmatrix} 1 & -1 \\ -1 & 1 \end{bmatrix}\),
+  so state \(b\) contributes \(p_0 p_1\, \delta_b \delta_b^\top\), with \(\delta_b\) the first row
+  of \(J_b\) minus the second: \(p_0 p_1 = 0.25\) and \(\delta_0 = (1, -1, 0)\), then
+  \(p_0 p_1 = 0.1875\) and \(\delta_1 = (2, 0, 0)\). Averaging,
+</p>
+
+\[
+F = \begin{bmatrix} 1/2 & -1/8 & 0 \\ -1/8 & 1/8 & 0 \\ 0 & 0 & 0 \end{bmatrix}, \qquad
+H = F + 0.5\, I
+\]
+
+<p>
+  Iteration 0: \(z_0 = H g = (0.875, 0.5, 0.5)\), \(\alpha_0 = 3 / 1.875 = 1.6\),
+  \(x_1 = (1.6, 1.6, 1.6)\), \(r_1 = (-0.4, 0.2, 0.2)\), \(\rho_1 = 0.24\) and
+  \(d_1 = r_1 + 0.08\, d_0 = (-0.32, 0.28, 0.28)\). Iteration 1:
+  \(z_1 = (-0.355, 0.215, 0.14)\), \(\alpha_1 = 0.24 / 0.213 = 80/71\) and
+  \(x_2 = (88/71, 136/71, 136/71)\). Two iterations do not solve this \(3 \times 3\) system:
+  the exact solution is \((1.2307692, 1.8461538, 2)\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 16,384, 2 &le; <code>A</code> &le; 64 and 1 &le; <code>P</code> &le; 8,192</li>
+  <li><code>A</code> &times; <code>P</code> &le; 16,384 (one state's slice of <code>jac</code> is at most 64 KB) and <code>B</code> &times; <code>A</code> &times; <code>P</code> &le; 33,554,432 (<code>jac</code> is at most 128 MiB)</li>
+  <li>0.001 &le; <code>damping</code> &le; 1 and 1 &le; <code>iters</code> &le; 15</li>
+  <li>The damped system is well conditioned: \((\lambda_{\max}(F) + \mu) / \mu \le 150\). The test Jacobians have standard normal entries times per-parameter scales spread over up to two decades, so \(\lambda_{\max}(F) \lesssim 2\); a damping below 0.01 only appears with \(F = 0\)</li>
+  <li><code>jac</code>, <code>probs</code> and <code>g</code> are float32. <code>probs</code> is non-negative and its rows sum to 1 up to float32 rounding; rows may contain zeros (masked actions) or be one-hot (deterministic states)</li>
+  <li><code>g</code> is not normalized: one test uses a gradient with entries of about \(10^{-6}\), as real policy gradients often are. Every step of the definition is invariant to the scale of \(g\) (multiplying \(g\) by \(c\) multiplies \(x\) by \(c\)), so the answer must not depend on any absolute constant</li>
+  <li><code>x</code> is accepted when every element is within \(10^{-4} \max_j \lvert x^\text{ref}_j \rvert + 10^{-4} \lvert x^\text{ref}_i \rvert\) of a float64 reference. On systems this well conditioned, careful float32 arithmetic stays within about \(2 \cdot 10^{-6}\); bf16 or TF32 products do not</li>
+  <li>Performance is measured with <code>B</code> = 2,048, <code>A</code> = 8, <code>P</code> = 2,048, <code>damping</code> = 0.1, <code>iters</code> = 10</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1502.05477">Trust Region Policy Optimization, Schulman et al. (2015)</a>: Appendix C solves for the step with conjugate gradient and Fisher-vector products</li>
+  <li>A Natural Policy Gradient, Kakade (NeurIPS 2001)</li>
+  <li><a href="https://arxiv.org/abs/1412.1193">New Insights and Perspectives on the Natural Gradient Method, Martens (2014)</a></li>
+  <li><a href="https://nvlpubs.nist.gov/nistpubs/jres/049/jresv49n6p409_A1b.pdf">Methods of Conjugate Gradients for Solving Linear Systems, Hestenes and Stiefel (1952)</a></li>
+  <li><a href="https://www.cs.cmu.edu/~quake-papers/painless-conjugate-gradient.pdf">An Introduction to the Conjugate Gradient Method Without the Agonizing Pain, Shewchuk (1994)</a></li>
+  <li><a href="https://spinningup.openai.com/en/latest/algorithms/trpo.html">Spinning Up: TRPO</a> and the <a href="https://github.com/openai/baselines/blob/master/baselines/common/cg.py">OpenAI Baselines CG</a> (which stops at an absolute \(\rho_k \lt 10^{-10}\))</li>
+</ul>

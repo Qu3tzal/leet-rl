@@ -1,0 +1,203 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does one output pixel depend on?</summary>
+  <p>
+    Follow a single output pixel back through the four steps. The resize reads 2 &times; 2
+    luminance values, each luminance needs 3 channels, and each channel is a max over 2 frames.
+    That is 24 input bytes, and nothing else. You never need the full-resolution grayscale image.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    The raw frames are 201,600 bytes per environment, the stack 28,224. How many bytes must any
+    implementation read and write, and how many does a chain of float32 tensor operations over
+    210 &times; 160 images move? Which raw rows are never read by any tap?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the stack shift is not a dependency problem</summary>
+  <p>
+    The thread that computes output pixel \(p\) can also move pixel \(p\) through all four slots:
+    read the three old values into registers, then write the four new ones. No other thread ever
+    touches those addresses, so the in-place shift needs no temporary and no synchronization.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written as 15 GPU operations, and almost every one makes a full
+  pass over memory. The <code>.float()</code> copy of the max turns 103 MB of uint8 pixels into
+  413 MB of float32. Each of the three luminance products reads a channel slice
+  <code>rgb[..., c]</code>, a stride-3 view of that interleaved tensor, so every product drags
+  the whole 413 MB through the memory system. The two additions, the resize, the rounding, the
+  clamp, the cast and the stack's <code>cat</code>/<code>where</code>/<code>copy_</code> add
+  smaller passes. In total that is about 3.8 GB of traffic for a computation whose output is 29 MB.
+</p>
+<p>
+  The floor is set by the raw frames. A fused kernel reads each needed byte once. A downscale by
+  2.5 with 2 taps reads 168 of the 210 rows, so it moves 0.8 &times; 206.4 MB = 165.1 MB of frames.
+  On top of that, it reads the 3 old slots and writes the 4 new ones: 50.6 MB at
+  <code>N</code> = 1,024. That is <strong>216 MB</strong>, or <strong>0.22 ms</strong> at the RTX
+  4090's ~1,000 GB/s. A plain device-to-device copy that moves the same 216 MB (108 MB read,
+  108 MB written) takes 0.23 ms on this GPU (about 950 GB/s), which is the practical floor. The
+  arithmetic is negligible: about 40 flops per output pixel.
+</p>
+<p>
+  The stack shift accounts for a quarter of the floor, and a different layout would remove most of
+  it. With a <em>ring buffer</em>, each environment keeps a head index, the new frame overwrites
+  the oldest slot, and nothing else moves. That writes 7 KB per environment instead of moving
+  49 KB, about 20% less traffic overall. The consumer pays a little: the Q-network's first
+  convolution must read the slots in rotated order, which costs only a per-environment offset, and
+  a reset must still fill or mask the other slots. DQN replay buffers go further and store every
+  frame once, assembling stacks by index when sampling. Here the layout is fixed, because the
+  consumer expects an ordered <code>[N, 4, 84, 84]</code> tensor.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fewer passes in eager PyTorch (not enough)</h3>
+<p>
+  Eager PyTorch cannot avoid materializing intermediates, but it can make them smaller. First
+  <code>index_select</code> the 168 rows the taps need, then take the max in uint8. Blend the two
+  vertical taps with <code>lerp</code>. Finally, apply the luminance weights and the horizontal
+  resize together as one matrix product: a raw row of 160 interleaved RGB pixels is a 480-vector,
+  and both steps are linear, so they combine into a single 480 &times; 84 matrix. That runs in
+  about 2.3 ms, roughly 2&times; faster than the reference. It is still several passes over
+  float32 copies of the frames.
+</p>
+
+<h3>2. One fused kernel, generated: <code>torch.compile</code> (PyTorch) and XLA (JAX)</h3>
+<p>
+  Write the computation per output pixel instead of per image. Precompute the 84 row taps and the
+  84 column taps, gather the four source pixels of every output pixel
+  (<code>frames[:, :, y0[:, None], x0[None, :]]</code> gives <code>[N, 2, 84, 84, 3]</code>), and
+  do the max, the luminance, the blend and the rounding on <code>[N, 84, 84]</code> tensors. In
+  eager mode this is no faster, because each gather materializes. Under <code>torch.compile</code>,
+  however, Inductor fuses the four gathers and all the arithmetic into one Triton kernel that reads
+  the uint8 frames and writes the uint8 frame (<code>solution.pytorch.py</code>). In that kernel
+  every output pixel issues its own 24 byte loads. They look scattered, but neighboring output
+  pixels read neighboring bytes, so a warp's loads land in the same few cache lines and the cache
+  absorbs the reuse.
+</p>
+<p>
+  Two details matter. Compile with <code>dynamic=False</code> and mark only the batch dimension
+  dynamic: with <code>dynamic=True</code> the frame strides become symbolic and the kernels take
+  about 1.8&times; more GPU time (0.52 ms instead of 0.28 ms). The table's 0.33 ms also includes
+  about 0.05 ms of host time per call (guard checks and three launches), which is not negligible
+  at this size. The stack update reads slots that it also
+  overwrites. In eager mode, <code>stack[:, :3] = stack[:, 1:]</code> raises an error for exactly
+  that reason. Written functionally (<code>cat</code> and <code>where</code>, then
+  <code>copy_</code> into <code>stack</code>), the update is compiled by Inductor into a
+  temporary plus a copy back. Those two small extra kernels, about 70 MB of extra traffic, are
+  most of the gap to the hand-written CUDA kernel.
+</p>
+<p>
+  The JAX solution (<code>solution.jax.py</code>) is the same formulation, and XLA fuses it the
+  same way. The idiomatic one-liner
+  <code>jax.image.resize(gray, (N, 84, 84), "linear", antialias=False)</code> computes the same
+  values. But it first materializes the full-resolution grayscale image and then resizes it with
+  two dense contractions, which takes about 1.0 ms instead of 0.45 ms.
+</p>
+
+<h3>3. One hand-written kernel: staged rows and wide memory operations (CUDA)</h3>
+<p>
+  <code>solution.cu</code> does the whole update, stack included, in a single kernel organized
+  around memory transactions. A block owns 12 output rows of one environment (7 blocks per
+  environment). Instead of letting every output pixel gather its own 24 bytes and relying on the
+  cache for the reuse, the block first stages the 24 raw rows its taps need into shared memory
+  (the rows that no tap uses, one in five, are never read). Each thread loads 16-byte chunks of
+  both frames: rows start at multiples of 480 bytes, so the loads are aligned. It combines them
+  with <code>__vmaxu4</code>, which takes the max of 4 packed bytes in one instruction, so the
+  per-channel max needs no unpacking. After one <code>__syncthreads</code>, each thread computes
+  4 adjacent output pixels from shared memory: it evaluates the half-pixel tap formula in float32,
+  as torch's <code>interpolate</code> does, blends the four luminances, rounds with
+  <code>rintf</code>, saturates, and packs the 4 bytes into one 32-bit word.
+</p>
+<p>
+  The stack update follows Hint 3. The thread owns its 4 pixels in all four slots, so it reads
+  the three old words into registers and then writes the four new ones, one 32-bit word per slot.
+  The in-place shift needs no synchronization and no temporary, so the kernel avoids the copy
+  back that the compiled PyTorch solution pays for. A resetting environment skips the old-slot
+  loads and writes the new frame into every slot.
+</p>
+<p>
+  The important detail is latency, not instruction count. The thread issues its old-slot loads
+  <em>before</em> staging, so their DRAM round trip overlaps the frame loads. A first version
+  converted the staged rows to grayscale in a second shared-memory pass and only then touched the
+  stack. It took about 0.35 ms instead of 0.26 ms, because each block waited for two DRAM round
+  trips in sequence. With the overlap, the kernel runs within about 15% of the device-copy floor.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test (<code>N</code> = 1,024) as
+  <code>scripts/validate.py</code> measures it, measured on an RTX 4090. The values are typical
+  medians over several runs. The GPU is shared with other work, which sometimes pushes it into
+  slower phases where every implementation takes 1.5&ndash;4.5&times; longer.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (15 operations, float32 full-resolution intermediates)</td><td>4.3 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: per-pixel gathers, fused by XLA</td><td>0.45 ms</td><td>9&times;</td></tr>
+    <tr><td>PyTorch: per-pixel gathers, fused by <code>torch.compile</code></td><td>0.33 ms</td><td>13&times;</td></tr>
+    <tr><td>CUDA: staged rows, 16-byte loads, packed max, 32-bit stack words</td><td>0.26 ms</td><td>16&times;</td></tr>
+    <tr><td>Bandwidth floor (216 MB at ~1,000 GB/s; a device copy moving 216 MB takes 0.23 ms)</td><td>0.22 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The best speedup, about 16&times; for the CUDA kernel, is close to the ratio of the bytes moved
+  (3.8 GB against 216 MB, about 18&times;).
+  The reference is not launch-bound: each of its 15 operations moves a lot of data, so fusion
+  pays off by cutting traffic, not launch overhead. The generated kernels are within about
+  2&times; of the floor, and the hand-written CUDA kernel within about 15% of a plain copy.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Truncating instead of rounding.</strong> <code>.to(torch.uint8)</code>, JAX's
+    <code>.astype(jnp.uint8)</code> and a C cast all truncate, which is wrong for about half of the
+    pixels. Round first, with <code>torch.round</code>, <code>jnp.round</code> or
+    <code>rintf</code>.
+  </li>
+  <li>
+    <strong>Rounding twice.</strong> Rounding the grayscale image to uint8 before resizing (what
+    an OpenCV pipeline does, since <code>cvtColor</code> returns uint8) changes about 4% of the
+    output pixels. Keep \(Y\) in float until the end.
+  </li>
+  <li>
+    <strong>Max, then gray, per channel.</strong> The max of two grayscale images is not the
+    grayscale of the per-channel max. A red frame and a green frame give yellow, 226, under the
+    per-channel max, but only 150 under the max of grays. Dropping the max (using the last frame
+    only) loses the sprites drawn in the other frame, and averaging the frames halves their
+    brightness.
+  </li>
+  <li>
+    <strong>Channel order.</strong> The frames are RGB. Applying OpenCV's <code>BGR2GRAY</code>,
+    or the weights in the wrong order, gives pure red the value 29 instead of 76. BT.709 weights
+    (0.2126, 0.7152, 0.0722) are a different standard.
+  </li>
+  <li>
+    <strong>Resize conventions.</strong> <code>align_corners=True</code>, nearest-neighbor, area
+    averaging and antialiased bilinear are all different filters, and a 1-pixel checkerboard
+    exposes each of them. Watch for library defaults: torchvision's tensor <code>resize</code>
+    antialiases by default, while <code>F.interpolate</code> does not. Also check that
+    \(\lambda\) weights the <em>second</em> tap.
+  </li>
+  <li>
+    <strong>Stack order and resets.</strong> Slot 0 is the oldest frame and the new frame goes to
+    slot 3. A reset fills all four slots with the new frame: not zeros, and not the last slot only.
+  </li>
+  <li>
+    <strong>Racing the in-place shift.</strong> If different threads handle different slots of the
+    same pixel (one thread per <code>(n, k, p)</code> doing <code>stack[n, k, p] = stack[n, k + 1, p]</code>),
+    a thread can read slot \(k + 1\) after another thread has already overwritten it. The result
+    depends on scheduling and may pass small tests. Give one thread all four slots of a pixel and
+    read before writing.
+  </li>
+  <li>
+    <strong>Index arithmetic.</strong> <code>n * 201,600</code> overflows a 32-bit
+    <code>int</code> beyond about 10,650 environments. Use 64-bit offsets for the environment base.
+  </li>
+</ul>

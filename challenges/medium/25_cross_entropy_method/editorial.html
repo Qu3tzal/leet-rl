@@ -1,0 +1,172 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: how much of the input does the answer depend on?</summary>
+  <p>
+    The update only looks at the <code>k</code> elite sequences: 64 of the 1,024 candidates in the
+    performance test. Deciding which ones they are needs only the returns, which are 128 times
+    smaller than the samples. What does that say about the order of the work?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: selecting is not sorting</summary>
+  <p>
+    You need the elite set, not the ranking. It is everything at or above the <code>k</code>-th
+    largest return, and finding that threshold orders nothing else. Map each float to an unsigned
+    integer with the same order, then build the threshold digit by digit from the most significant
+    one, counting how many keys are still above it: that is a radix select.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one block per planner</summary>
+  <p>
+    A planner's 1,024 returns (4 KB) fit in shared memory or registers. Select there, compact the
+    <code>k</code> elite indices into a short list, then let the threads read the elite
+    sequences. Each one is <code>H</code> &middot; <code>D</code> contiguous floats, so a warp
+    reading consecutive columns of one elite is perfectly coalesced.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: the variance of a converged distribution</summary>
+  <p>
+    Late in planning, the samples cluster tightly: spread 10<sup>&minus;3</sup> around 1.75. Then
+    \(E[x^2]\) and \(E[x]^2\) agree to six digits, and their float32 difference is noise. Square the
+    deviations from the mean instead. A second pass over the elites is cheap, because they are
+    still in cache.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is written as a definition. It first converts the whole population to float64
+  (134 MB read, 268 MB written), then fully sorts every planner's returns, and only then gathers the
+  elites and reduces them in a dozen small kernels. The float64 copy alone moves 400 MB, about
+  0.4 ms at the RTX 4090's ~1,000 GB/s, and 15 of every 16 sequences it converts are thrown away.
+</p>
+<p>
+  The work actually needed is small: read the returns (256 &times; 1,024 &times; 4 B = 1 MB),
+  the elite sequences (256 &times; 64 &times; 128 &times; 4 B = 8.4 MB) and the old mean and std,
+  then write the new ones (4 &times; 131 KB). That is about 10 MB, a <strong>10 &micro;s</strong>
+  floor. The real enemy at this size is latency. A kernel that moves only 10 MB never reaches peak
+  bandwidth, and the gather cannot start until the selection has finished. Each kernel launch also
+  costs several microseconds of host time.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Select first, read later (PyTorch)</h3>
+<p>
+  Swap the order: <code>torch.topk(returns, k, sorted=False)</code> runs a radix select on each row
+  (no full sort), advanced indexing gathers only the <code>k</code> elite sequences as float32,
+  <code>torch.std_mean(..., correction=0)</code> computes both statistics in one Welford kernel,
+  and two in-place <code>lerp_</code> calls apply the momentum. The samples traffic drops from
+  402 MB to 8 MB. That is the main lesson of this challenge, and on its own it gives about a 10&times;
+  speedup. What remains is seven kernels: about 44 &micro;s of GPU time (<code>topk</code> 17,
+  gather 15, <code>std_mean</code> 6) plus the Python overhead of launching them.
+</p>
+
+<h3>2. One block per planner, radix select in shared memory (CUDA)</h3>
+<p>
+  Fuse everything into one kernel, with one block of 256 threads per planner, and follow the
+  textbook algorithm (PyTorch's own <code>topk</code> kernel is a radix select too). The block maps
+  each of its planner's returns to an order-preserving <code>uint32</code> key and stores the keys
+  in shared memory. Four passes of 8-bit digits each build a 256-bin histogram of the candidates'
+  next digit with shared atomics, then a block-wide prefix sum (one thread per bin, warp shuffles
+  plus warp totals) finds the bin that holds the <code>k</code>-th largest key. After the fourth
+  pass the threshold is that key exactly, and the elites are exactly the keys &ge; it. A second
+  loop compacts the elite indices in index order: a warp ballot gives each elite its rank inside
+  the warp, and the warp totals give the warp's offset. Finally, thread <code>c</code> owns column
+  <code>c</code> and walks the <code>k</code> elites twice (mean, then squared deviations, the
+  second pass served by the cache), with an unrolled loop so that several independent loads are in
+  flight. At every step a warp reads 32 consecutive floats of one elite sequence, fully coalesced.
+</p>
+<p>
+  Compacting the indices matters: walking all 1,024 candidates and skipping the losers would load
+  the same bytes, but would take <code>S</code> / <code>k</code> = 16 times more loop trips.
+  Profiled on fresh inputs, the select takes ~5 &micro;s and the gather and reduction
+  ~15 &micro;s. Using all 256 threads with 16-byte loads, or even making the elites contiguous, did
+  not change the gather time. At 8 MB it is bound by latency and ramp-up, not by instructions or
+  access pattern. Launching through <code>ctypes</code> costs only a few microseconds, so CUDA is
+  the fastest solution and gets closest to the floor.
+</p>
+
+<h3>3. The same idea in JAX</h3>
+<p>
+  <code>jax.lax.top_k</code> selects per row (it needs a static <code>k</code>, hence
+  <code>static_argnames</code>), and <code>jnp.take_along_axis</code> gathers the elites. XLA lowers
+  <code>top_k</code> to a dedicated GPU top-k kernel (a warp-level select, not a full sort) and
+  fuses the rest into a handful of kernels, so it too reads only the elites. At this size,
+  though, the measured time is mostly host overhead: dispatching a jitted call on freshly imported DLPack buffers costs more than the
+  ~0.08 ms the device work takes, and it is the noisiest entry of the table (0.23&ndash;1.1 ms
+  across runs). In a real planner, sampling, the model rollout and the refit would all live in
+  one jitted function, and that overhead would be paid once per plan rather than once per refit.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, typical of several <code>validate.py</code> runs,
+  measured on an RTX 4090 shared with other work (when other processes are busy, these small times
+  can grow several-fold):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 copy of all samples, full sort, gather)</td><td>0.59 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: lax.top_k, take_along_axis</td><td>0.23 ms</td><td>2.6&times;</td></tr>
+    <tr><td>PyTorch: topk, gather the elites, std_mean, lerp</td><td>0.058 ms</td><td>10&times;</td></tr>
+    <tr><td>CUDA: one block per planner, 8-bit radix select in shared memory</td><td>0.021 ms</td><td>28&times;</td></tr>
+    <tr><td>Bandwidth floor (10 MB at ~1,000 GB/s)</td><td>0.010 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Highest return wins.</strong> PETS's code minimizes costs (it sorts ascending); here
+    returns are maximized. Taking the bottom <code>k</code> is the most common porting bug.
+  </li>
+  <li>
+    <strong>Population standard deviation.</strong> Divide by <code>k</code>:
+    <code>torch.std</code> and <code>torch.var</code> divide by <code>k</code> &minus; 1 unless
+    given <code>correction=0</code>, which is NaN at <code>k</code> = 1 and slightly too wide
+    otherwise.
+  </li>
+  <li>
+    <strong>What is smoothed, and with which weight.</strong> Codebases differ: PETS smooths the
+    variance, TD-MPC only the mean, iCEM the standard deviation (as here). The momentum weights the
+    <em>old</em> value, so <code>momentum</code> = 0.1 means 90% new.
+  </li>
+  <li>
+    <strong>Measure \(\sigma^e\) around \(\mu^e\).</strong> Updating <code>mean</code> in place
+    first and then computing deviations from it uses the blended mean, which is wrong whenever
+    <code>momentum</code> &gt; 0.
+  </li>
+  <li>
+    <strong>Select per planner.</strong> One global top-<code>P</code>&middot;<code>k</code> over all
+    returns gives some planners too many elites and others none.
+  </li>
+  <li>
+    <strong>Float keys.</strong> Comparing raw float bits as unsigned integers orders negative
+    numbers backwards: set the sign bit of positive floats and flip every bit of negative ones.
+    Lanes past <code>S</code> in the last chunk of candidates must never count: skip them (the CUDA
+    kernel's <code>s &lt; S</code> guard) or give them the smallest key, 0. Padding them with the
+    key of 0.0 makes them outrank every negative return, and the compaction then writes more than
+    <code>k</code> indices.
+  </li>
+  <li>
+    <strong>Resolve all 32 bits.</strong> A radix select that stops one digit early (a loop bound
+    of <code>shift &gt; 0</code> instead of <code>shift &gt;= 0</code> over 8-bit digits, or 31
+    steps instead of 32 with one-bit digits) works whenever neighboring returns are far apart, then
+    keeps too many elites when the <code>k</code>-th and (<code>k</code> + 1)-th returns differ
+    only in their last mantissa bits.
+    A functional test uses returns one float32 step apart for exactly this reason.
+  </li>
+  <li>
+    <strong>Catastrophic cancellation.</strong> \(E[x^2] - E[x]^2\) in float32 fails on the nearly
+    converged test (and can go negative). Use two passes, or shift the data by any one elite
+    before accumulating.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> Converting or sorting the whole population before selecting
+    it; sorting when a select suffices; and launching many small kernels for a problem whose entire
+    working set is 10 MB.
+  </li>
+</ul>

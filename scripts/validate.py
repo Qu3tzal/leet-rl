@@ -30,7 +30,6 @@ from scripts.gpu_lock import gpu_lock  # noqa: E402
 PYTHON = str(ROOT / ".venv" / "bin" / "python")
 SOLUTION_FILES = {
     "pytorch": "solution.pytorch.py",
-    "triton": "solution.triton.py",
     "cuda": "solution.cu",
     "jax": "solution.jax.py",
 }

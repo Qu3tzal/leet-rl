@@ -1,0 +1,235 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: two outputs, one pass</summary>
+  <p>
+    Every weight and every loss term needs only <code>q1[b]</code>, <code>q2[b]</code> and
+    <code>v[b]</code>. Compute \(u_b\) once, write the weight, and keep the loss term in a register.
+    The only thing that crosses from one transition to another is a sum.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    The irreducible work is 12 bytes read and 4 bytes written per transition. How many passes over
+    memory does a formula-by-formula implementation make, and how wide is each element if it works
+    in float64?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: adding up 16 million positive numbers</summary>
+  <p>
+    A float32 running sum goes wrong long before it overflows. Once the sum is about \(2^{24}\)
+    times a typical term, half a unit in the last place of the sum is as large as the term, and
+    small terms are rounded away entirely. Add up each block as a tree, store one partial sum per
+    block, then add up the partials.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: infinity is fine, NaN is not</summary>
+  <p>
+    \(e^{\beta u}\) overflows to inf for \(\beta u \gt 88.7\), and \(\min(\infty, M) = M\) in IEEE
+    arithmetic. A NaN only appears if you do arithmetic on the inf, such as multiplying it by a
+    0/1 mask.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is vectorized, with no loop, but it converts to float64 and spells the formulas
+  out one operation at a time: the minimum, two conversions, the subtraction, the comparison and
+  its conversion, \(\tau - \cdot\), the absolute value, the square, the product, the mean, then
+  \(\beta u\), the exp, the clamp and the copy back to float32. That is about fifteen kernels,
+  most of them reading and writing 134 MB float64 arrays: about 3.6 GB of traffic in all.
+</p>
+<p>
+  The work itself is one read of <code>q1</code>, <code>q2</code> and <code>v</code> and one write
+  of <code>weights</code>: 16 bytes per transition, or \(16 \times 2^{24}\) bytes = 268 MB
+  (256 MiB) for the performance test. At the RTX 4090's ~1,000 GB/s that is a
+  <strong>0.27 ms</strong> floor. The reference moves about 13 times more data, and not quite at
+  full speed (3.6 GB in 4.2&ndash;5.7 ms, depending on the run, is 630&ndash;870 GB/s), so 15 to
+  20&times; is the most any implementation can gain over it. The loss adds nothing to the floor: it is a sum of values that
+  are already in registers. This challenge is not about a clever algorithm; it is about getting
+  the number of passes over memory down to one while keeping the sum accurate.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, fewer passes (eager PyTorch)</h3>
+<p>
+  The obvious first step is to drop float64 and reuse buffers: compute \(u\) in place in
+  <code>weights</code> with <code>torch.minimum(..., out=)</code> and <code>sub_</code>, get the
+  loss from two dot products (\(\sum u^2\) and \(\sum \max(u, 0)^2\), since
+  \(|\tau - \mathbb{1}[u \lt 0]| u^2 = (1 - \tau) u^2 + (2\tau - 1) \max(u, 0)^2\)), then finish the
+  weights with <code>mul_</code>, <code>exp_</code> and <code>clamp_</code>. In eager mode every
+  operation is still its own pass over memory, about eight of them (1.2 GB): it measured 1.1 ms,
+  four times the floor. Fusion is the whole game here.
+</p>
+
+<h3>2. One fused kernel from torch.compile (PyTorch)</h3>
+<p>
+  <code>torch.compile</code> fuses elementwise chains well, but written over the flat
+  <code>[B]</code> tensors, this function becomes <em>two</em> passes over the inputs: Inductor
+  splits the 16-million-element reduction into 384 partial rows of its own choosing (plus a tiny
+  kernel that adds them up), and the elementwise <code>weights</code> no longer match that
+  iteration space, so they get a kernel of their own that reads all three inputs again. That is
+  470 MB instead of 268, and it measured 0.51 ms.
+</p>
+<p>
+  The fix in <code>solution.pytorch.py</code> is to choose the split yourself. Viewed as
+  <code>[rows, 4096]</code>, the row sums and the weights iterate over the same index space, and
+  Inductor emits a single kernel that reads each input once, writes the weights and returns one
+  partial sum per row (the <code>B % 4096</code> tail goes through the same compiled function as one
+  short row). That kernel takes 0.29 ms on the GPU, within 8% of the floor. Two details matter.
+  <code>torch.where(u &lt; 0, 1 - tau, tau)</code> with a Python float makes Dynamo specialize on
+  <code>tau</code> and recompile for every new value, so the solution writes the weight as
+  arithmetic, <code>abs(tau - (u &lt; 0).float())</code>. And the views are taken outside the
+  compiled function, because writing through a reshaped slice of an input inside it trips
+  Inductor's dynamic-shape reshape logic. The rest of the measured time is the compiled
+  function's own per-call overhead (guards and launch), about 40 &micro;s.
+</p>
+
+<h3>3. One launch: grid-stride float4 and a last-block finish (CUDA)</h3>
+<p>
+  <code>solution.cu</code> writes the structure of step 2 by hand: one pass that reads each input
+  once, writes each weight once and reduces the loss terms in registers to one partial sum per
+  block, so the partials are the only extra memory traffic. It also removes the second launch that the
+  compiled PyTorch solution still needs to add up its partials. A fixed grid of four 256-thread
+  blocks per SM walks the batch with a grid-stride loop of <code>float4</code> loads and stores
+  (one 128-bit access per input and per output); a scalar loop handles the last
+  <code>B % 4</code> transitions. Each thread adds its four terms pairwise and then into a register
+  accumulator (32 additions at the performance size), and each block reduces with warp shuffles.
+  The second launch is avoided with the threadfence pattern: each block publishes its partial,
+  calls <code>__threadfence()</code> and takes a ticket from a global counter with
+  <code>atomicAdd</code>. The block that draws the last ticket knows every partial is visible, adds
+  them up in index order, writes the loss and resets the counter for the next call. Because the
+  partials are added in a fixed order, not with one <code>atomicAdd</code> per block, the loss is
+  reproducible from run to run. The kernel takes 274 &micro;s on the GPU, the fastest main kernel
+  of the three solutions and close to the 0.27 ms floor, and with one launch from C the host
+  overhead is a few microseconds.
+</p>
+
+<h3>4. Let the compiler find it (JAX)</h3>
+<p>
+  The plain formulas are enough for XLA. Its optimized HLO has a single multi-output fusion that
+  reads <code>q1</code>, <code>q2</code> and <code>v</code> once and returns both the weights and
+  4,096 partial sums, followed by three tiny kernels (\(1 - \tau\), the sum of the partials and the
+  division). The fusion takes 294 &micro;s on the GPU, close to the hand-written CUDA kernel; the
+  measured time adds the host-side overhead of a JAX call, more than 0.1 ms.
+</p>
+
+<h3>How accurate is float32?</h3>
+<p>
+  The loss terms are all \(\ge 0\), so there is no cancellation and the only question is how the
+  rounding errors of the additions accumulate. A running sum of \(n\) terms has an error bound
+  proportional to \(n \varepsilon\) (\(\varepsilon = 2^{-24}\)). Worse, its error is systematic:
+  when the sum is \(2^{24}\) times a typical term, every term smaller than half an ulp of the sum
+  is lost, so the result drifts low instead of averaging out. A tree has a bound proportional to
+  \(\log_2 n \cdot \varepsilon\), and a blocked scheme (a short serial chain per thread, then trees)
+  stays close to that. Measured relative errors of <code>value_loss</code> at
+  <code>B</code> = 2<sup>24</sup>, against the float64 reference:
+</p>
+<table>
+  <thead><tr><th>Summation</th><th>Relative error</th></tr></thead>
+  <tbody>
+    <tr><td>One float32 running sum (one <code>atomicAdd</code> per element)</td><td>3.3 &times; 10<sup>-2</sup> (always low)</td></tr>
+    <tr><td>Tree per 1,024-element block, then one float atomic add per block (16,384 in sequence)</td><td>0.5&ndash;4 &times; 10<sup>-6</sup></td></tr>
+    <tr><td>The three solutions (trees and short blocked chains)</td><td>1 &times; 10<sup>-8</sup> &ndash; 1 &times; 10<sup>-7</sup></td></tr>
+  </tbody>
+</table>
+<p>
+  The checker accepts a relative 10<sup>-4</sup>: every tree or blocked scheme passes with a wide
+  margin, and the running sum fails even at the 5-million-transition functional test, where it is
+  already off by about 5 &times; 10<sup>-3</sup>. Float64 accumulators are not needed, but the
+  float64 reference is: it makes the comparison independent of the order in which the solution
+  adds things up. The running sum is also slow: 16 million atomic updates of a single address
+  serialize in L2, and that version took 22.5 ms, slower than the reference.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 (typical values over several
+  runs; the GPU is shared, so single runs vary):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, about fifteen kernels)</td><td>4.18 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: torch.compile over a <code>[rows, 4096]</code> view</td><td>0.350 ms</td><td>12&times;</td></tr>
+    <tr><td>JAX: plain formulas, multi-output fusion by XLA</td><td>0.457 ms</td><td>9&times;</td></tr>
+    <tr><td>CUDA: float4 grid-stride, last-block finish</td><td>0.315 ms</td><td>13&times;</td></tr>
+    <tr><td>Bandwidth floor (268 MB at ~1,000 GB/s)</td><td>0.27 ms</td><td>15&times;</td></tr>
+  </tbody>
+</table>
+<p>
+  The reference varied most between runs (4.2&ndash;5.7 ms: fifteen kernels give contention more
+  chances to show), so the PyTorch and CUDA speedups range from about 12 to 18&times;. They stop
+  there because the reference is a vectorized program: the gain is roughly the ratio of bytes
+  moved (13&times;), times the reference's lower bandwidth efficiency. All three solutions run
+  their main kernel close to peak bandwidth (274&ndash;294 &micro;s on the GPU, against the
+  0.27 ms floor); what separates them is per-call host overhead. At the paper's minibatch of 256
+  transitions (4 KB), that overhead is all there is: the reference takes 0.079 ms (fifteen
+  launches), the compiled PyTorch 0.053 ms (Dynamo guards) and CUDA 0.007 ms (one launch from C).
+  The same fusion that saves bandwidth at 16 million transitions saves launches at 256.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The minimum of the critics.</strong> IQL's target is \(\min(\hat Q_1, \hat Q_2)\), the
+    same pessimistic clipped double-Q estimate as TD3's. The mean of the two, or <code>q1</code>
+    alone, gives a more optimistic value function. One test makes \(\min(q1, q2) = v\) exactly while
+    each critic alone is above <code>v</code> at every other index.
+  </li>
+  <li>
+    <strong>The direction of the asymmetry.</strong> The weight \(\tau\) goes to the transitions
+    where the target is <em>above</em> \(V\), which pulls \(V\) up toward the best in-support
+    actions. Swapping \(\tau\) and \(1 - \tau\) learns the lower expectile, a pessimistic
+    min-like value. A test with \(\tau = 0.99\) and \(V\) mostly too high is off by about
+    35&times; with the swap. At \(\tau = 0.5\) the loss is <em>half</em> the squared error, not the
+    MSE.
+  </li>
+  <li>
+    <strong>Squared, not absolute.</strong> \(|\tau - \mathbb{1}[u \lt 0]| \cdot |u|\) is the
+    quantile-regression (pinball) loss, which IQL's paper discusses as an alternative. Expectiles
+    use the square.
+  </li>
+  <li>
+    <strong>\(\beta\) multiplies.</strong> AWR writes \(\exp(A / \beta)\) with a temperature; IQL
+    multiplies by an inverse temperature. With \(\beta = 0\) every weight must be exactly 1 (plain
+    behavior cloning), which a test checks; dividing produces inf and NaN there.
+  </li>
+  <li>
+    <strong>Overflow.</strong> Blending with a mask, <code>e * (e &lt; M) + M * (e &gt;= M)</code>,
+    turns an overflowed <code>e</code> into \(\infty \cdot 0\) = NaN. Clipping the argument at
+    \(M\) instead of \(\ln M\) gives \(e^{100}\), which is inf in float32. Either
+    <code>min(exp(beta * u), M)</code> or <code>exp(min(beta * u, log(M)))</code> is safe. One
+    test pushes \(\beta u\) into the thousands, past even float64's range.
+  </li>
+  <li>
+    <strong>No batch normalization.</strong> Some advantage-weighted methods normalize the weights
+    with a softmax over the batch. IQL does not: each weight is \(e^{\beta u}\) on its own, clipped.
+    And the loss is a mean, not a sum.
+  </li>
+  <li>
+    <strong>Float32 summation.</strong> One <code>atomicAdd</code> per element into a single float
+    is a running sum, with the systematic error described above, and 16 million atomic updates of
+    one address also serialize in L2 (22.5 ms). The 5-million-transition test catches it.
+  </li>
+  <li>
+    <strong>Grids and tails.</strong> A fixed grid without a grid-stride loop, a <code>float4</code>
+    loop without a scalar tail, or a final reduction that reads at most a fixed number of partials
+    all pass the small tests. Several tests have odd sizes (4,097, 100,003, 5,000,003), and the
+    largest one loses 16% of its terms under any cap at 2<sup>22</sup> elements.
+  </li>
+  <li>
+    <strong><code>value_loss</code> starts as garbage.</strong> The runner fills outputs with NaN
+    before calling <code>solve</code>, so a design that accumulates into <code>value_loss</code> with
+    atomics must zero it first (one more launch). Writing it once, from a fixed-order sum of
+    partials, avoids both the launch and the run-to-run nondeterminism.
+  </li>
+  <li>
+    <strong>Performance: the second pass.</strong> Computing the loss in one kernel and the weights
+    in another reads the 201 MB of inputs twice. That is the plain <code>torch.compile</code>
+    result, and it is what any formula-by-formula version does. So is calling
+    <code>.item()</code> on the loss, which stalls the CPU until the GPU catches up.
+  </li>
+</ul>

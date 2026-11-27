@@ -1,0 +1,206 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what depends on what?</summary>
+  <p>
+    Every element of the gradient needs \(\lambda\), and \(\lambda\) needs all of
+    <code>q_pi</code>. So a global reduction must finish before the first gradient element can be
+    written. But look at what it reduces: <code>q_pi</code> has \(B\) elements, the three
+    <code>[B, D]</code> inputs have \(B D\) each.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    The irreducible work is to read <code>dq_da</code>, <code>pi_actions</code> and
+    <code>data_actions</code> once and write <code>grad_actions</code> once: 16 bytes per element.
+    How many bytes per element does each tensor operation of a straightforward implementation move,
+    and how many of those operations are there?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the BC sum rides along</summary>
+  <p>
+    The behavior-cloning term needs \(\sum (\pi - a)^2\), and the gradient pass already holds
+    \(\pi - a\) in registers. Accumulate it there into one partial sum per block, and add the
+    partials up at the very end, when the loss is assembled.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: the Q term in closed form</summary>
+  <p>
+    \(-\lambda \cdot \frac{1}{B}\sum_b q_b = -\alpha \sum_b q_b / \sum_b |q_b|\). Both sums come
+    out of the same small pass over <code>q_pi</code>, and \(\lambda / B = \alpha / \sum_b |q_b|\)
+    is the only number the gradient pass needs from it.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is already vectorized: there is no loop, just about twenty tensor operations. Its
+  cost is memory traffic. It converts every input to float64 (read 4 bytes, write 8), then each
+  subtraction, square, scale, add and the final copy back to float32 makes another full pass over
+  \(B \times D\) doubles. That adds up to about 150 bytes per element, 1.3 GB for the performance
+  test, and the reference runs close to the bandwidth limit doing it.
+</p>
+<p>
+  The work itself is one read of <code>dq_da</code>, <code>pi_actions</code> and
+  <code>data_actions</code>, one write of <code>grad_actions</code> (16 bytes per element) and one
+  read of <code>q_pi</code>. For <code>B</code> = 1,048,576 and <code>D</code> = 8 that is
+  \(4 \cdot 2^{20} + 16 \cdot 8 \cdot 2^{20}\) bytes = 138 MB (132 MiB). At the RTX 4090's
+  ~1,000 GB/s that is a <strong>0.14 ms</strong> floor. The reference moves about ten times more,
+  so about 10&times; is the most any implementation can gain over it. This challenge is not about
+  a clever algorithm; it is about counting passes over memory and getting that count down to one.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, in place, no host sync (PyTorch)</h3>
+<p>
+  Reduce <code>q_pi</code> first: \(\lambda / B = \alpha / \sum_b |q_b|\) is one
+  <code>vector_norm(q_pi, 1)</code> and one division, and it stays a 0-dim tensor on the GPU.
+  Converting it to a Python float with <code>.item()</code> would make the CPU wait for the GPU in
+  the middle of the function. Then compute \(\pi - a\) once, straight into
+  <code>grad_actions</code>, take its squared norm with <code>torch.dot</code>, and finish the
+  gradient in place with <code>mul_</code> and <code>addcmul_</code> (which accepts the 0-dim
+  tensor as its multiplier). The loss is assembled from the three sums with one
+  <code>addcdiv</code>.
+</p>
+<p>
+  On paper this still makes four passes over <code>[B, D]</code> data, but on the RTX 4090 the
+  32 MB difference stays in the 72 MB L2 cache between kernels, so the re-reads of
+  <code>grad_actions</code> are much cheaper than DRAM traffic. The result is within 30% of the
+  hand-written CUDA kernel. That is a property of this size, not of the code: with
+  <code>D</code> = 17 the 68 MB arrays no longer fit, and the same code takes 0.62 ms against
+  0.35 ms for the CUDA kernel. <code>torch.compile</code> does not help here: Inductor emits the
+  BC reduction and the gradient as two separate kernels that both read <code>pi_actions</code> and
+  <code>data_actions</code> (24 bytes per element instead of 16), plus a per-call overhead of its
+  own: it measured 0.26 ms, slower than eager.
+</p>
+
+<h3>2. One heavy pass with the BC sum fused in (CUDA)</h3>
+<p>
+  Read the formulas in dependency order rather than in the order they are written. The gradient
+  needs exactly one number from a reduction, \(\sum_b |q_b|\), and that reduction is over the small
+  tensor. So <code>solution.cu</code> makes two launches:
+</p>
+<ol>
+  <li><code>q_sums_kernel</code> (pass 1): at most 256 blocks reduce <code>q_pi</code> in a
+    grid-stride loop, each to a partial \(\sum |q|\) and \(\sum q\); at the performance size that
+    is 4,096 values per block (4 MB read, a few microseconds).</li>
+  <li><code>grad_kernel</code> (pass 2): each block first adds up the \(|q|\) partials of pass 1
+    itself (at most 256, one per thread, served from L2: cheaper than another launch), then
+    streams the flattened <code>[B, D]</code> arrays, writes the gradient and accumulates its
+    partial \(\sum (\pi - a)^2\), which costs nothing extra because \(\pi - a\) is already in
+    registers. The gradient never needs the row index, so the whole <code>[B, D]</code> block is
+    one flat array of <code>N</code> = <code>B</code> &times; <code>D</code> elements and
+    <code>D</code> does not matter.</li>
+</ol>
+<p>
+  The order matters. Computing the loss first and the gradient afterwards, as the formulas are
+  written, reads <code>pi_actions</code> and <code>data_actions</code> twice (24 bytes per
+  element). Writing the BC half of the gradient in a first heavy pass and adding
+  \(-\lambda g / B\) in a second one re-reads and re-writes <code>grad_actions</code> (also 24).
+  Only "the small reduction first, then everything else in one pass" reaches 16.
+</p>
+<p>
+  The gradient kernel uses <code>float4</code> loads and stores (one 128-bit access per array per
+  iteration, plus a scalar loop for the last <code>N % 4</code> elements) in a grid-stride loop
+  over four blocks per SM. The loss gets no launch of its own: each block publishes its BC
+  partial, calls <code>__threadfence()</code> and increments a global counter with
+  <code>atomicAdd</code>; the block that draws the last ticket knows every partial is visible,
+  adds them up in index order, writes the loss and resets the counter for the next call. This is
+  the classic "threadfence reduction" pattern. The atomic only hands out the tickets: the partials
+  themselves are added in a fixed order, so the loss is bitwise reproducible from run to run, which
+  it would not be if every block atomically added its partial into <code>loss</code>. The partial
+  sums live in static <code>__device__</code> arrays, so <code>solve</code> allocates nothing.
+</p>
+<p>
+  A single kernel would need a grid-wide barrier between the <code>q_pi</code> reduction and the
+  gradient (a cooperative launch). It would save one launch of a few microseconds; the
+  <code>q_pi</code> pass is 3% of the bytes, and the two-kernel version already moves the 138 MB
+  at about 880 GB/s, within 12% of the floor.
+</p>
+
+<h3>3. Let the compiler find the plan (JAX)</h3>
+<p>
+  Written as the plain formulas, the JAX version gets the two-pass plan of step 2 from XLA: one
+  reduction fusion over <code>q_pi</code>, then one multi-output fusion that reads the three
+  <code>[B, D]</code> inputs once, writes the gradient and reduces \((\pi - a)^2\) in the same
+  kernel (about 146 &micro;s on the GPU). Its measured time is higher: the kernels take about
+  0.16 ms, and the remaining 0.1 ms or so is the host-side overhead of the JAX call itself.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 (typical values over
+  several runs; the GPU is shared, so single runs vary):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, about 20 operations)</td><td>1.41 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: float32, in place, no host sync</td><td>0.20 ms</td><td>7&times;</td></tr>
+    <tr><td>JAX: plain formulas, fused by XLA</td><td>0.25&ndash;0.30 ms</td><td>5&times;</td></tr>
+    <tr><td>CUDA: float4 grid-stride, last-block loss</td><td>0.157 ms</td><td>9&times;</td></tr>
+    <tr><td>Bandwidth floor (138 MB at ~1,000 GB/s)</td><td>0.14 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The speedups stop near 10&times; because the reference is already a vectorized program running
+  at full bandwidth: the gain is roughly the ratio of bytes moved. At the paper's minibatch size
+  (<code>B</code> = 256, <code>D</code> = 6: 25 KB) the picture flips and only launches count: the
+  reference takes 0.079 ms, eager PyTorch 0.045 ms and CUDA 0.011 ms (two launches from C). The
+  same fusion that saves bandwidth at <code>B</code> = 1,048,576 saves launches at
+  <code>B</code> = 256.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The BC normalization.</strong> The paper writes the regularizer as
+    \((\pi(s) - a)^2\), which for vector actions reads naturally as a per-transition squared norm
+    averaged over the batch. The official code uses <code>F.mse_loss</code>, which also averages
+    over the <code>D</code> action dimensions. Summing over <code>D</code> makes the BC term
+    <code>D</code> times stronger, which silently changes the effective \(\alpha\) by the same
+    factor (6&times; on HalfCheetah). The pure-BC test (<code>alpha</code> = 0, <code>D</code> = 17)
+    catches it; so does a missing factor 2 in its gradient.
+  </li>
+  <li>
+    <strong>\(\lambda\) is detached.</strong> Without the detach, the gradient also flows through
+    \(\sum |q|\). When every Q value is positive, the Q term is then
+    \(-\alpha \sum q / \sum |q| = -\alpha\), a constant, and its gradient vanishes entirely: the
+    actor would only imitate. A test with all-positive Q values catches it.
+  </li>
+  <li>
+    <strong>The mean of |Q|, not |mean Q| or mean Q.</strong> Dropping the absolute value makes
+    \(\lambda\) negative when the Q values are negative (per-step penalties, such as AntMaze with
+    the common reward &minus; 1 shift), so the actor would <em>minimize</em> Q. Taking the
+    absolute value of the mean instead goes wrong when Q values have both signs. One test covers
+    each case.
+  </li>
+  <li>
+    <strong>No epsilon.</strong> The official code divides by <code>Q.abs().mean()</code> as is.
+    Adding <code>1e-6</code> "for safety" is harmless for typical Q values in the hundreds, but
+    changes \(\lambda\) by about 1% when \(|Q|\) is around 10<sup>-4</sup>, which a dedicated
+    test catches.
+  </li>
+  <li>
+    <strong>The 1/B in the gradient.</strong> <code>Q.mean()</code> contributes
+    \(-\lambda g_{bd} / B\), not \(-\lambda g_{bd}\). The gradient entries are therefore tiny
+    (around 10<sup>-7</sup> at the performance size), which is why the checker compares them
+    relative to the size of the two terms rather than with a fixed absolute tolerance.
+  </li>
+  <li>
+    <strong>Tails.</strong> <code>B</code> &times; <code>D</code> is rarely a multiple of the block
+    size or of 4: a grid that rounds down, or a <code>float4</code> loop without a scalar tail,
+    leaves the last elements unwritten. Several tests have odd sizes such as 777 &times; 7. The
+    same goes for reductions: a <code>q_pi</code> pass whose grid is capped (for example at 256
+    partials) must loop over the rest of the input, or it silently drops Q values once
+    <code>B</code> exceeds 256 &times; 256; one test has 131,071 of them.
+  </li>
+  <li>
+    <strong>Performance: host syncs and extra passes.</strong> <code>.item()</code> to get
+    \(\lambda\) on the CPU stalls the pipeline; computing the loss first and the gradient afterwards
+    reads <code>pi_actions</code> and <code>data_actions</code> twice; one atomic add per element
+    into a single float serializes millions of updates on one address.
+  </li>
+</ul>

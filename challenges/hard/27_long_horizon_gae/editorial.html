@@ -1,0 +1,249 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: where is the parallelism?</summary>
+  <p>
+    With <code>N</code> = 4, one thread per environment means four threads on a GPU that can run
+    over a hundred thousand. Each of them walks four million dependent steps. The only real
+    parallelism is along time, but \(A_t\) depends on \(A_{t+1}\). How can a backward
+    recurrence be split into independent pieces?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the recurrence is a composition of affine maps</summary>
+  <p>
+    The TD errors \(\delta_t\) and the coefficients
+    \(c_t = \gamma\lambda(1 - \text{terminated}_t)(1 - \text{truncated}_t)\) depend only on the
+    inputs. Step \(t\) is then the map \(f_t(x) = \delta_t + c_t x\), and
+    \(A_t = (f_t \circ f_{t+1} \circ \dots \circ f_{T-1})(0)\). Composing two affine maps gives
+    another one: \((c_1, d_1) \circ (c_2, d_2) = (c_1 c_2,\; d_1 + c_1 d_2)\). This operation is
+    associative but <em>not</em> commutative, and \((1, 0)\) is its identity: the maps form a
+    monoid. Associativity is all a parallel scan needs.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: tiles, summaries, carries</summary>
+  <p>
+    Cut time into tiles of a thousand steps or so. A tile can compute the composition of its own
+    maps without knowing anything about the others. Once you know \(A\) at the first row of the
+    next tile, every advantage inside this tile follows from its local scan:
+    \(A_t = D_t + C_t \cdot A_{\text{next tile}}\), where \((C_t, D_t)\) composes the tile's maps
+    from \(t\) to its end.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: one pass over memory</summary>
+  <p>
+    A three-pass scan reads the inputs twice. To read them only once, let each tile publish its
+    summary as soon as it has one, and let it look at the tiles after it (later in time) for the
+    carry it needs: this is the single-pass scan with <em>decoupled look-back</em>.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the obvious parallel algorithm, a Hillis&ndash;Steele scan: in pass \(j\), every
+  step composes its map with the one \(2^j\) steps later, so after \(\lceil \log_2 T \rceil\) = 22
+  passes every \(d_t\) covers \(t, \dots, T-1\) and equals \(A_t\). It is easy to check
+  (each pass is two vectorized lines) and it runs in float64, so it is a trustworthy definition.
+  But it does \(O(T \log T)\) work: each of the 22 passes reads and writes the whole
+  16.8-million-element float64 arrays several times, about 1.7 GB of traffic per pass and
+  38 GB in total, where a sequential scan touches each element once. That is 40&ndash;60 ms.
+</p>
+<p>
+  The one-thread-per-environment kernel of the medium GAE challenge is far worse here: its four
+  threads take <strong>0.6&ndash;0.9 s</strong>, more than ten times slower than the float64 reference,
+  because each one waits on a chain of four million dependent steps while the rest of the GPU
+  idles.
+</p>
+<p>
+  The floor is set by memory. Every element needs <code>rewards</code>, <code>values</code> and the
+  two flags read once, and both outputs written once: \(4 + 4 + 1 + 1\) bytes in and \(4 + 4\)
+  out, or 18 bytes &times; 16,777,216 = 302 MB. <code>final_values</code> adds almost nothing if
+  you read it only where <code>truncated</code> = 1 (about 1,700 steps), and 67 MB if you read
+  all of it. At the RTX 4090's ~1,000 GB/s, 302 MB is a <strong>0.30 ms</strong> floor. In
+  practice an elementwise kernel that moves exactly these bytes without any scan reaches about
+  900 GB/s and takes 0.34 ms: that is the realistic target.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Separate the parallel work from the scan</h3>
+<p>
+  The next values, the TD errors \(\delta_t\) and the coefficients \(c_t\) are elementwise, so
+  compute them all at once. Use <em>selects</em> (<code>torch.where</code>, <code>jnp.where</code>,
+  a branch in CUDA), not multiplications by a mask. <code>final_values</code> can be NaN or
+  infinite wherever <code>truncated</code> = 0, and \(0 \times \text{NaN} = \text{NaN}\). What remains is
+  the scan \(A_t = \delta_t + c_t A_{t+1}\).
+</p>
+
+<h3>2. A chunked scan in eager PyTorch (<code>solution.pytorch.py</code>)</h3>
+<p>
+  View time as \(B\) chunks of 32 steps. A loop of 31 steps, each two launches over all \(B\)
+  chunks at once, turns every row into the composition of the maps from it to the end of its chunk.
+  Row 0 of each chunk is then that chunk's summary. The \(B\) summaries are themselves a scan,
+  32 times shorter, so the same function recurses on them: 4,194,304 &rarr; 131,072 &rarr; 4,096
+  &rarr; 128 &rarr; 4 steps. A broadcast <code>addcmul_</code> then gives every row of chunk
+  \(b\) the advantage at the first row of chunk \(b + 1\). The scan does \(O(T)\) work, and the
+  whole solution makes 275 launches, ~15&times; faster than the reference. It is still bound by launch overhead and
+  by the dozen memory passes that eager PyTorch cannot fuse.
+</p>
+
+<h3>3. A work-efficient associative scan (<code>solution.jax.py</code>)</h3>
+<p>
+  <code>jax.lax.associative_scan</code> takes the composition as its combine function (with
+  <code>reverse=True</code> it is called as <code>fn(later, earlier)</code>) and runs XLA's
+  odd/even recursion: pair up neighbors, scan the half-length sequence, then fill in the other
+  half. That is \(O(T)\) work in \(O(\log T)\) depth, and XLA fuses each level into one kernel.
+  It takes 1.1&ndash;1.3 ms, roughly 35&times; faster than the reference, but each level is
+  another pass over memory.
+</p>
+
+<h3>4. One pass with decoupled look-back (<code>solution.cu</code>)</h3>
+<p>
+  Step 2 has the right structure: summarize every tile, scan the summaries, give every tile its
+  carry. Even with each of those phases fused into one kernel, that structure reads the inputs
+  twice: the first and the last kernel both need the tile's maps, and rebuilding them from the
+  inputs is cheaper than storing the local scan (as step 2 does) and reading it back. That is
+  470 MB in all, 0.47 ms at 1,000 GB/s. None of the solutions implements that three-kernel
+  version. The CUDA kernel does all three phases in a single pass. Each 512-thread block handles
+  one tile. Thread \(j\) owns 8 consecutive steps of environment \(j \bmod N\), so for
+  <code>N</code> = 4 a tile is 128 segments &times; 8 = 1,024 steps, and 4,096 tiles fill the GPU
+  even though <code>N</code> is tiny. The block:
+</p>
+<ol>
+  <li>
+    Takes its tile from an atomic ticket counter, counting from the end of time. Never use
+    <code>blockIdx</code> for this: blocks are not guaranteed to be scheduled in order. With
+    tickets, a block only ever waits for tiles handed out before it, which are already running.
+  </li>
+  <li>
+    Loads its maps into registers, folds each thread's 8 maps into one, and runs a suffix scan
+    over the segments of each environment in shared memory. Hillis&ndash;Steele is fine here: its
+    \(\log\) factor costs nothing on 512 entries.
+  </li>
+  <li>
+    Publishes the tile's <em>aggregate</em> \((C, D)\) per environment with status AGGREGATE.
+  </li>
+  <li>
+    Looks back. A warp reads the descriptors of the next 32 tiles at once and uses
+    <code>__ballot_sync</code> to find the nearest one whose status is INCLUSIVE, meaning its
+    first-row advantage \(A\) is final. A known \(A\) is the constant map \(x \mapsto A\), the
+    pair \((0, A)\), so an ordered shuffle reduction of the 32 maps yields the carry directly. It
+    stops early when the accumulated coefficient is 0: an episode boundary in between means
+    nothing further ahead can matter.
+  </li>
+  <li>
+    Publishes its own first-row advantage (INCLUSIVE), then finishes the local recurrence and
+    writes both outputs.
+  </li>
+</ol>
+<p>
+  The status words use release stores and acquire loads (<code>cuda::atomic_ref</code>), so
+  whoever sees a status also sees the data written before it. Aggregates and inclusive values
+  live in separate arrays, so a reader never mixes the two. The descriptors are cleared by a
+  <code>cudaMemsetAsync</code> before each launch. <code>final_values</code> is loaded only in the
+  truncated branch, so its sectors are almost never fetched. Every other input byte is read once
+  and every output written once, and on a quiet GPU the kernel runs within about 15% of the
+  no-scan kernel that moves the same bytes.
+</p>
+
+<h3>Numerics: products of \(c_t\)</h3>
+<p>
+  The scan multiplies coefficients together. Since \(c_t \le \gamma\lambda \le 1\) the
+  products never grow, so they never overflow. Without an episode boundary they underflow at
+  the performance test's \(\gamma\lambda \approx 0.949\), becoming subnormal after about
+  1,700 steps and exactly 0 by about 2,000. That is harmless: a contribution weighted by
+  \(10^{-38}\) is far below float32's resolution of \(A_t\), which is about
+  \(10^{-7} |A_t|\).
+</p>
+<p>
+  Rounding errors do not pile up over millions of steps either. Each combine rounds once, and an
+  error made at step \(t + k\) reaches \(A_t\) damped by \((\gamma\lambda)^k\). The largest
+  float32 error is systematic: \(\gamma\lambda\) itself is rounded to float32, a relative error
+  \(\epsilon\) of a few \(10^{-8}\), and since
+  \(A_t = \sum_k (\gamma\lambda)^k \delta_{t+k}\), every advantage moves by about
+  \(\epsilon \sum_k k (\gamma\lambda)^k \delta_{t+k}\). That sum grows like
+  \((1 - \gamma\lambda)^{-3/2}\). On the performance test, sequential, chunked and
+  tree-ordered float32 scans all stay within about 6&times;10<sup>-6</sup> of the float64
+  reference, but at \(\gamma\lambda = 0.989\) they reach 8&times;10<sup>-5</sup>. That is why
+  the constraints cap \(\gamma\lambda\) at 0.99 for long rollouts.
+</p>
+<p>
+  The tempting closed form,
+  \(A_t = (\gamma\lambda)^{-t}\sum_{s \ge t} (\gamma\lambda)^{s} \delta_s\) (within an
+  episode) evaluated with one cumulative sum, does the opposite: \((\gamma\lambda)^{t}\)
+  underflows to 0 and \((\gamma\lambda)^{-t}\) overflows after about 1,700 steps, so any long
+  rollout turns into inf and NaN, and \(\gamma\lambda = 0\) breaks it outright. Rescaling per
+  chunk only moves the problem. Never divide by products of \(c_t\).
+</p>
+
+<h2>Performance</h2>
+<p>
+  Medians of 15 runs of the performance test, measured on an RTX 4090 by
+  <code>scripts/validate.py</code>. The GPU is shared with jobs outside the benchmark lock, so
+  the same kernel varied by more than 3&times; between runs. The table gives the typical median
+  (from runs on a quiet GPU) and the range over four runs. Speedups use the typical times.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Typical</th><th>Range (4 runs)</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 Hillis&ndash;Steele, 22 passes)</td><td>41 ms</td><td>41&ndash;59 ms</td><td>1&times;</td></tr>
+    <tr><td>One thread per environment (the medium challenge's kernel, timed separately)</td><td>0.6 s</td><td>0.6&ndash;0.9 s</td><td>0.07&times;</td></tr>
+    <tr><td>PyTorch: chunked scan, 275 launches</td><td>2.8 ms</td><td>2.8&ndash;3.2 ms</td><td>15&times;</td></tr>
+    <tr><td>JAX: <code>lax.associative_scan</code></td><td>1.2 ms</td><td>1.1&ndash;1.3 ms</td><td>35&times;</td></tr>
+    <tr><td>CUDA: single pass, decoupled look-back</td><td>0.39 ms</td><td>0.39&ndash;1.36 ms</td><td>105&times;</td></tr>
+    <tr><td>Same bytes, no scan (realistic floor, ~900 GB/s)</td><td>0.34 ms</td><td></td><td></td></tr>
+    <tr><td>Bandwidth floor (302 MB at ~1,000 GB/s)</td><td>0.30 ms</td><td></td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Truncation is not termination.</strong> A truncated step bootstraps from
+    <code>final_values</code>: the time limit is not part of the task, so the cut-off state still
+    has a value. Treating it as terminal (no bootstrap) biases the critic toward zero near time
+    limits. Treating it as no boundary at all bootstraps from \(V_{t+1}\), the first state of the
+    next episode, and leaks advantage across the reset.
+  </li>
+  <li>
+    <strong>Both flags cut the carry; only termination drops the bootstrap.</strong> Bootstrapping
+    a truncation correctly but still carrying \(A_{t+1}\) across it is a classic half-fix.
+  </li>
+  <li>
+    <strong>Both flags at once: terminated wins.</strong> Gymnasium can report both when the
+    terminal state is reached exactly at the time limit. The state is terminal, so its value is 0
+    whatever <code>final_values</code> says.
+  </li>
+  <li>
+    <strong>The last step.</strong> If step \(T - 1\) is truncated, it bootstraps from
+    <code>final_values</code>, not from <code>last_values</code>, which is the value of the
+    <em>reset</em> observation.
+  </li>
+  <li>
+    <strong>Garbage that must be ignored.</strong> Select, never multiply by a mask:
+    \(0 \times \text{NaN}\) and \(0 \times \infty\) are NaN. In a kernel, loading
+    <code>final_values</code> only where <code>truncated</code> = 1 also skips its memory traffic.
+  </li>
+  <li>
+    <strong>The operator is not commutative.</strong> Swapping the arguments of the composition,
+    getting the argument order of a library's reverse scan wrong, or using a reduction that
+    reorders elements all give wrong answers that can look plausible.
+  </li>
+  <li>
+    <strong>Tile boundaries.</strong> The last row of a tile needs \(V_{t+1}\) from the first row
+    of the next tile, and the carry must reach every row of the tile through its local
+    coefficient product \(C_t\), not just the last row. The functional tests put terminations
+    and truncations exactly on the first and last rows of power-of-two tiles.
+  </li>
+  <li>
+    <strong>Look-back protocol.</strong> Hand out tiles by ticket, not <code>blockIdx</code>
+    (otherwise the look-back can deadlock). Order data before status with release and acquire,
+    or with fences and volatile loads. Never mistake a tile's aggregate for its inclusive prefix.
+    Reset the descriptors before every launch.
+  </li>
+  <li>
+    <strong>In-place Hillis&ndash;Steele.</strong> Each pass must read the previous pass's values.
+    Updating <code>d[t]</code> in place while another thread still needs the old value is a race;
+    double-buffer, or evaluate the right-hand side completely first as the reference does.
+  </li>
+</ul>

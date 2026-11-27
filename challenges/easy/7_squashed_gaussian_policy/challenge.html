@@ -1,0 +1,124 @@
+<p>
+  Sample actions from Soft Actor-Critic's tanh-squashed Gaussian policy and compute their
+  log-probabilities. For each state, the SAC actor outputs the mean and log standard deviation of a
+  diagonal Gaussian. An action is drawn with the <em>reparameterization trick</em>,
+  \(u = \mu + \sigma \varepsilon\) with standard normal noise \(\varepsilon\), so that gradients flow
+  through the sample back into the actor. Then \(\tanh\) squashes it into \((-1, 1)\) and an affine
+  map rescales it to the environment's action bounds. Squashing changes the density, so the
+  log-probability needs a change-of-variables correction. This runs on every SAC gradient step,
+  twice: on the next states for the soft Bellman target
+  \(r + \gamma (1 - d) (\min_k \bar Q_k(s', a') - \alpha \log \pi(a' \mid s'))\), and on the current states
+  for the actor loss \(\alpha \log \pi(\tilde a \mid s) - Q(s, \tilde a)\) and the temperature loss.
+  The entropy terms are only as good as \(\log \pi\), and the textbook formula breaks down in
+  float32 exactly when actions saturate. Here the noise is an input, and each row is one state.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(mean, log_std, noise, action_scale, action_bias, actions, log_probs, log_std_min, log_std_max, B, D)</code> with the signature unchanged</li>
+  <li>Write the actions into <code>actions</code> (shape <code>[B, D]</code>) and their log-probabilities, summed over the <code>D</code> action dimensions, into <code>log_probs</code> (shape <code>[B]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>mean</code>, <code>log_std</code> and <code>noise</code> are row-major <code>[B, D]</code>:
+  element <code>[i, d]</code> is action dimension <code>d</code> of state <code>i</code>.
+  <code>log_std</code> is the raw network output, which is <em>clamped</em> (a hard clamp, not a
+  tanh rescaling) to <code>[log_std_min, log_std_max]</code>. Writing \(\mu\), \(\varepsilon\) for
+  <code>mean[i, d]</code>, <code>noise[i, d]</code> and \(s_d\), \(c_d\) for
+  <code>action_scale[d]</code>, <code>action_bias[d]</code>:
+</p>
+
+\[
+\ell = \min\bigl(\max(\texttt{log_std}[i, d],\ \texttt{log_std_min}),\ \texttt{log_std_max}\bigr), \qquad
+\sigma = e^{\ell}, \qquad
+u = \mu + \sigma \varepsilon
+\]
+
+\[
+\texttt{actions}[i, d] = s_d \tanh(u) + c_d
+\]
+
+\[
+\texttt{log_probs}[i] = \sum_{d=0}^{D-1} \Bigl[ \log \mathcal N(u;\ \mu, \sigma) - \log s_d - \log\bigl(1 - \tanh^2 u\bigr) \Bigr]
+\]
+
+<p>
+  This is the log-density, in nats, of the action vector actually sent to the environment: the map
+  \(u \mapsto s \tanh(u) + c\) is invertible with a diagonal Jacobian of entries
+  \(s_d (1 - \tanh^2 u_d)\). Two details matter:
+</p>
+<ul>
+  <li>
+    <strong>The Gaussian term is evaluated through the noise.</strong> Since \((u - \mu) / \sigma =
+    \varepsilon\) exactly,
+    \(\log \mathcal N(u; \mu, \sigma) = -\tfrac12 \varepsilon^2 - \ell - \tfrac12 \log 2\pi\).
+    Do not recompute \((u - \mu) / \sigma\) from a float32 \(u\): when \(\sigma\) is tiny,
+    \(\mu + \sigma \varepsilon\) rounds to \(\mu\).
+  </li>
+  <li>
+    <strong>\(\log(1 - \tanh^2 u)\) is the exact value</strong>, with no \(+10^{-6}\) inside the
+    log as some implementations add. In float32, \(\tanh u\) rounds to \(\pm 1\) once \(|u| \gt 9\)
+    or so, and \(1 - \tanh^2 u\) is then exactly 0 (it has lost most of its digits well before
+    that), while the true value is about \(2 \log 2 - 2|u|\). The stable identity is
+    \[
+    \log\bigl(1 - \tanh^2 u\bigr) = 2\bigl(\log 2 - u - \operatorname{softplus}(-2u)\bigr)
+    = 2\bigl(\log 2 - |u| - \log(1 + e^{-2|u|})\bigr),
+    \]
+    with \(\operatorname{softplus}(x) = \log(1 + e^x)\). The second form never overflows.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>D</code> = 2, <code>log_std_min</code> = -5,
+  <code>log_std_max</code> = 2, <code>action_scale</code> = [1, 2] and
+  <code>action_bias</code> = [0, 0.5]:
+</p>
+
+\[
+\text{mean} = \begin{bmatrix} 0 & 1 \\ -0.5 & 12 \end{bmatrix}, \quad
+\text{log_std} = \begin{bmatrix} 0 & -1 \\ 3 & -7 \end{bmatrix}, \quad
+\text{noise} = \begin{bmatrix} 0.5 & -1 \\ 1 & 2 \end{bmatrix}
+\]
+
+<p>
+  The clamp gives \(\ell = \begin{bmatrix} 0 & -1 \\ 2 & -5 \end{bmatrix}\), so
+  \(u = \begin{bmatrix} 0.5 & 0.632121 \\ 6.889056 & 12.013476 \end{bmatrix}\) and
+</p>
+
+\[
+\text{actions} = \begin{bmatrix} 0.462117 & 1.619021 \\ 0.999998 & 2.5 \end{bmatrix}
+\]
+
+<pre>
+log_probs = [-1.540298, 33.001453]
+</pre>
+
+<p>
+  In row 1, dimension 1 has \(u = 12.0135\): \(\tanh u = 1 - 7.3 \times 10^{-11}\), which is exactly
+  1 in float32. Its term is \(-\tfrac12 \cdot 2^2 + 5 - \tfrac12 \log 2\pi - \log 2 + 22.6407 =
+  24.0286\), with \(\log(1 - \tanh^2 u) = -22.6407\) from the identity. Computing
+  \(\log(1 - \tanh^2 u)\) directly in float32 gives <code>log_probs[1]</code> = +inf, and
+  \(\log(s_d (1 - \tanh^2 u) + 10^{-6})\) gives 24.65 instead of 33.00.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 262,144, 1 &le; <code>D</code> &le; 256 and <code>B</code> &times; <code>D</code> &le; 16,777,216</li>
+  <li>-20 &le; <code>log_std_min</code> &le; <code>log_std_max</code> &le; 2</li>
+  <li>|<code>mean</code>| &le; 20; |<code>log_std</code>| &le; 50 (raw values may lie far outside the clamp range); |<code>noise</code>| &le; 8 (in SAC, standard normal draws), so \(|u|\) can reach \(20 + 8e^2 \approx 79\)</li>
+  <li>0.01 &le; <code>action_scale</code> &le; 10 and |<code>action_bias</code>| &le; 10</li>
+  <li>All tensors are float32</li>
+  <li>Performance is measured with <code>B</code> = 262,144, <code>D</code> = 64, <code>log_std_min</code> = -20, <code>log_std_max</code> = 2</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1801.01290">Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor, Haarnoja et al. (2018)</a>, Appendix C (enforcing action bounds)</li>
+  <li><a href="https://arxiv.org/abs/1812.05905">Soft Actor-Critic Algorithms and Applications, Haarnoja et al. (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1312.6114">Auto-Encoding Variational Bayes, Kingma and Welling (2013)</a>: the reparameterization trick</li>
+  <li><a href="https://spinningup.openai.com/en/latest/algorithms/sac.html">OpenAI Spinning Up: SAC</a> (its PyTorch <code>core.py</code> uses the softplus identity) and <code>torch.distributions.transforms.TanhTransform</code>, which uses the same identity</li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/sac_continuous_action.py">CleanRL <code>sac_continuous_action.py</code></a> (action scale and bias, a tanh-rescaled log std, the \(+10^{-6}\) form) and <a href="https://github.com/DLR-RM/stable-baselines3/blob/master/stable_baselines3/common/distributions.py">Stable-Baselines3 <code>distributions.py</code></a> (clamp to [-20, 2])</li>
+</ul>

@@ -1,0 +1,205 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does each output need?</summary>
+  <p>
+    The sample is an add and an argmax: no softmax, no normalization. The log-probability needs one
+    more number per row besides the sampled logit, the log-normalizer
+    \(\log \sum_a e^{x_a}\). Both are reductions over the same row.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the passes over memory</summary>
+  <p>
+    The two inputs of the performance test are 256 MiB each and the outputs are tiny. Every
+    intermediate <code>[B, A]</code> tensor you write (the scores, a softmax, a shifted copy of the
+    logits) costs another write and read of that size. How long does reading the inputs once take
+    at about 1,000 GB/s?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the maximum and the sum in a single pass</summary>
+  <p>
+    Keep a running maximum \(m\) and a running sum \(s = \sum e^{x - m}\). For a new element
+    \(x\): if \(x \gt m\), set \(s \leftarrow s\,e^{m - x} + 1\) and \(m \leftarrow x\); otherwise
+    \(s \leftarrow s + e^{x - m}\). Two partial states merge as \(m = \max(m_1, m_2)\),
+    \(s = s_1 e^{m_1 - m} + s_2 e^{m_2 - m}\). The argmax state (best score, its index) merges just
+    as easily, as long as the lower index wins ties.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: one warp per row</summary>
+  <p>
+    A row of 1,024 actions is 4 KB per input. A warp can stream it with coalesced loads, keep the
+    whole state in registers, and combine its lanes with a few shuffles at the end. Watch the
+    lanes that see no action at all when <code>A</code> is small.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition, evaluated in float64 over chunks of 4,096 rows: it converts
+  both inputs to float64 (new tensors twice the size), adds them, takes the argmax, computes a
+  full float64 <code>log_softmax</code> of the chunk, and gathers one entry per row. Each of those
+  steps is a separate kernel over a <code>[rows, A]</code> tensor, which adds up to roughly 70
+  bytes of memory traffic per element, about nine times the 8 bytes (one logit, one noise value)
+  that the problem really needs. (A 32 MB float64 chunk partly stays in the 4090's 72 MB L2,
+  which speeds up the conversions and the add a little.)
+</p>
+<p>
+  The profiler shows a second cost: the float64 <code>log_softmax</code> alone is half of the
+  reference's time, and it moves its bytes at only about a third of DRAM speed. The RTX 4090
+  executes float64 arithmetic at 1/64 of the float32 rate, so its exponentials, not its memory
+  traffic, set the pace: on one 4,096 &times; 1,024 chunk, a float64 <code>exp</code> takes six
+  times as long as a float64 copy, while a float32 <code>exp</code> costs no more than a float32
+  copy. A float32 kernel never meets this limit.
+</p>
+<p>
+  The floor is reading the two inputs once: \(2 \times 65{,}536 \times 1{,}024 \times 4\) bytes
+  = 537 MB, plus 0.5 MB of outputs, or <strong>0.54 ms</strong> at the RTX 4090's ~1,000 GB/s. A
+  plain read of both tensors (<code>logits.sum()</code> and <code>gumbel.sum()</code>) takes
+  0.58 ms on this GPU, which is the practical target. In float32 the arithmetic (one add, two
+  compares and one exponential per element) is negligible, so this is a pure bandwidth problem.
+  The reference already makes only a handful of passes, so the achievable speedup is modest:
+  about 10&times;, not 100&times;.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Eager PyTorch: count the passes, then measure</h3>
+<p>
+  The direct translation is <code>argmax(logits + gumbel)</code>, then
+  <code>logits.gather(...) - torch.logsumexp(logits, 1)</code>. The add writes a 256 MiB
+  score tensor and the argmax reads it back. The surprise is <code>logsumexp</code>: it is a
+  composite of an <code>amax</code>, a subtraction, an <code>exp</code> and a <code>sum</code>, with
+  <code>[B, A]</code> temporaries, and the whole function takes 2.9 ms. Replacing it with
+  <code>torch.log_softmax(logits, 1).gather(...)</code> is faster (1.8 ms) even though it writes a
+  full <code>[B, A]</code> output, because <code>log_softmax</code> is one fused kernel that reads
+  each row once. (Both variants were measured separately and are not in <code>solution/</code>.)
+  Fewer bytes on paper do not help if they come in more passes.
+</p>
+
+<h3>2. Let the compiler fuse it (<code>solution.pytorch.py</code>)</h3>
+<p>
+  Under <code>torch.compile</code>, TorchInductor turns the add, the argmax, the max, the
+  exponential sum and the gather into a single generated kernel (the profiler shows it, plus two
+  tiny copies into the output buffers). At <code>A</code> = 1,024 it is a <em>persistent</em>
+  reduction: each row sits in registers, so all three reductions share a single read of the
+  inputs, and only <code>B</code> indices and <code>B</code> log-probabilities are written. That
+  reaches the floor up to launch and guard overhead. Two
+  details matter: <code>dynamic=False</code> (a shape-generic kernel would be tuned for the tiny
+  first test) together with a higher recompile limit, since the tests use about 15 shapes; and
+  writing the log-probability as \((x_a - m) - \log s\), not \(x_a - \text{logsumexp}(x)\) (see
+  Pitfalls).
+</p>
+
+<h3>3. One pass by hand: argmax and online log-sum-exp together (<code>solution.cu</code>)</h3>
+<p>
+  The CUDA kernel assigns one warp per row. Lane \(l\) visits actions \(l, l + 32, \dots\), so every
+  load instruction of the warp fetches 32 consecutive floats, and it keeps its own state in
+  registers: the best score and its action, and an online log-sum-exp that spends a single
+  exponential per element (the update of Hint 3: rescale the sum when the maximum moves,
+  otherwise add \(e^{x - m}\)). The state starts at \(m = -\infty\), \(s = 0\), so the first
+  element rescales the empty sum by \(e^{-\infty} = 0\). A lane visits its actions in increasing
+  order, so a <em>strict</em> comparison keeps the first of several equal scores. Five butterfly
+  steps of <code>__shfl_xor_sync</code> then merge the 32 states; the argmax merge compares
+  indices on equal scores, and the log-sum-exp merge is guarded for lanes that saw nothing.
+  Finally lane 0 reads the sampled logit back from global memory; the row was just streamed, so
+  that load hits the L2 cache.
+</p>
+<p>
+  With eight rows per block and dozens of resident warps per SM there are plenty of loads in
+  flight: switching to <code>float4</code> loads did not make it faster (0.595 vs 0.587 ms in a
+  side experiment), since scalar loads are already coalesced into full 128-byte transactions. The
+  kernel reads each input exactly once and runs at the speed of a plain read of the inputs.
+</p>
+
+<h3>4. JAX (<code>solution.jax.py</code>)</h3>
+<p>
+  <code>jnp.argmax(logits + gumbel, axis=1)</code> is literally how
+  <code>jax.random.categorical</code> samples. The normalizer is written out as in the PyTorch
+  solution, a row max and a shifted exponential sum, so that the log-probability can be formed as
+  \((x_a - m) - \log s\) (<code>jax.nn.logsumexp</code> would return the rounded
+  \(m + \log s\); see Pitfalls). XLA does fuse well: one multi-output reduction reads both inputs once and produces
+  the argmax of the scores together with the maximum of the logits. But it has no online
+  log-sum-exp, so the exponential sum is a second reduction that needs that maximum first and reads
+  the logits again: 768 MB instead of 537 MB.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test (<code>B</code> = 65,536, <code>A</code> = 1,024), measured on an RTX 4090 by <code>scripts/validate.py</code>:</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, chunked: convert, add, argmax, log_softmax, gather)</td><td>6.2 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: fused argmax + max, then a second pass for the exp-sum</td><td>1.12 ms</td><td>5.5&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused reduction kernel</td><td>0.66 ms</td><td>9.4&times;</td></tr>
+    <tr><td>CUDA: one warp per row, shuffle merges</td><td>0.62 ms</td><td>10.0&times;</td></tr>
+    <tr><td>Bandwidth floor (537 MB at ~1,000 GB/s)</td><td>0.54 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The runner's times include the host-side launch and synchronization (and, for PyTorch,
+  Dynamo's guard checks), a few hundredths of a millisecond on top of the kernel itself: timed
+  with CUDA events, the CUDA kernel takes 0.58 ms, the same as a plain read of the inputs. The
+  GPU is shared, so timings are noisy; under outside load a validation run measured everything
+  about twice as slow (reference 11.8 ms, CUDA 0.79 ms).
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The log-probability of the policy, not of the scores.</strong>
+    <code>log_softmax(logits + gumbel)</code> at the sampled action is a different number. PPO's
+    ratio needs \(\log \pi(a \mid s)\), the softmax of the logits alone; the noise only chooses
+    \(a\).
+  </li>
+  <li>
+    <strong>Subtract the maximum.</strong> \(e^{x}\) overflows float32 for \(x \gt 88.7\) and
+    underflows to exactly 0 for \(x \lt -103.3\) (in between it is a denormal that still logs
+    accurately, which is why the test uses logits below \(-110\)). Either way a naive
+    \(\log \sum e^{x}\) returns \(\pm\infty\). And it must be the row <em>maximum</em>: any shift
+    \(c\) is exact on paper, \(\log \sum e^{x} = c + \log \sum e^{x - c}\), but shifting by the
+    first logit, the row mean or the maximum of the first block overflows as soon as some logit
+    lies more than 88.7 above \(c\). Ramps over [&minus;1,000, 1,000] test exactly that.
+  </li>
+  <li>
+    <strong>Order of the final subtraction.</strong> \(x_a - (m + \log s)\) first rounds the
+    normalizer to a float32 near \(m\): with logits around 1,000 that is an error of up to
+    \(3 \cdot 10^{-5}\). \((x_a - m) - \log s\) is exact in its first step and errs by about
+    \(5 \cdot 10^{-7}\). Both pass, but only one of them is accurate.
+  </li>
+  <li>
+    <strong>Ties go to the lowest index, in every combine step.</strong> Within a lane or a
+    sequential sweep use a strict <code>&gt;</code>; when combining lanes, warps or blocks, compare
+    indices on equal scores. The flat-row test (every action ties) catches "last maximum wins", and
+    the test with the same (logit, noise) pair planted several times per row catches merges that
+    ignore the index.
+  </li>
+  <li>
+    <strong>Start from \(-\infty\), not 0.</strong> The running best score and the running maximum
+    must start at \(-\infty\), as they do in the CUDA kernel, and so must any padding of a
+    fixed-size tile that overhangs the end of the row. With a best score that starts at 0, no
+    action beats it whenever every real score is negative, and the lane keeps its placeholder
+    index <code>INT_MAX</code>, outside \([0, A)\); a padded 0 likewise wins the argmax and adds
+    \(e^{-m}\) to the sum. The test with logits in [&minus;130, &minus;110] makes every score
+    negative.
+  </li>
+  <li>
+    <strong>Empty lanes.</strong> A lane that saw no action holds \(m = -\infty\), \(s = 0\); merging
+    two of them computes \(e^{-\infty - (-\infty)} = \) NaN. In a butterfly this happens only when
+    <code>A</code> &le; 16, which is why a test uses six actions.
+  </li>
+  <li>
+    <strong>Rescale the running sum.</strong> When a new element \(x\) exceeds the running maximum
+    \(m\), the sum so far was measured against \(m\) and must be multiplied by \(e^{m - x}\) before
+    the new term is added (<code>s * __expf(m - x) + 1.0f</code> in the CUDA kernel), and the lane
+    merges need the same factor. Forgetting it adds up terms measured against different maxima.
+    In the ramp tests half the rows increase along the actions, so the maximum moves at every step
+    of every lane.
+  </li>
+  <li>
+    <strong>Drawing the noise yourself.</strong> Here the noise is an input, but in a real rollout
+    \(-\log(-\log U)\) is \(\pm\infty\) for \(U = 0\) or \(1\) (<code>torch.rand</code> can return
+    exactly 0), so clamp \(U\) into the open interval. And the noise must be fresh at every step:
+    reusing it makes consecutive actions correlated.
+  </li>
+</ul>

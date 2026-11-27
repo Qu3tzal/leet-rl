@@ -1,0 +1,189 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: how big is one environment?</summary>
+  <p>
+    Four floats, a step counter and an action. That fits in a handful of registers. Environments
+    never interact, so one thread can own one environment from its first load to its last store,
+    with no shared memory and no synchronization.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the passes over memory</summary>
+  <p>
+    Each line of the reference is a separate kernel that reads and writes whole <code>[N]</code>
+    float64 tensors. How many bytes does one step actually <em>have</em> to move per environment,
+    and how long does that take at your GPU's memory bandwidth?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: reset without a branch</summary>
+  <p>
+    Compute the next state for every environment, then <em>select</em> the reset row where the
+    episode ended. Do you need to read the <code>reset_states</code> rows of the environments that
+    keep running?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference upcasts to float64 and evaluates the dynamics one operation at a time: about 50
+  kernels. Most of them read two full <code>[N]</code> float64 intermediates and write a third
+  (34 MB each at <code>N</code> = 4,194,304), which adds up to roughly 4 GB of memory traffic for
+  a step that needs a few hundred megabytes. On top of that, it computes sines and cosines in
+  float64, and GeForce GPUs run float64 at 1/64 of the float32 rate.
+</p>
+<p>
+  The floor is set by memory alone. The arithmetic is about 50 flops and one sine/cosine per
+  environment: well under a gigaflop for the whole batch, which takes microseconds. Every
+  environment must read its state, counter and action (16 + 4 + 4 bytes) and write its final
+  state, new state, counter, reward and two flags (16 + 16 + 4 + 4 + 1 + 1 bytes): 66 bytes, or
+  277 MB for the performance test. Reading the reset rows unconditionally would add 16 bytes per
+  environment (344 MB in total). But only finished episodes need them, about 6.5% of the
+  environments in the performance test. A 32-byte DRAM sector holds two rows, so about 12.6% of
+  <code>reset_states</code> must actually be fetched, which is 8 MB. That gives
+  <strong>285 MB</strong>, a <strong>0.29 ms</strong> floor at the RTX 4090's ~1,000 GB/s. A
+  plain device-to-device copy reached about 950 GB/s on this (shared) GPU, so ~0.30 ms is the
+  practical floor.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32 and a fusing compiler (PyTorch)</h3>
+<p>
+  Rewriting the step in float32 with in-place outputs already gives about 3&times; (around 2 ms).
+  It is still about 40 kernels, but each one moves half the bytes, at full float32 speed. Wrapping the
+  step in <code>torch.compile</code> (<code>solution.pytorch.py</code>) lets Inductor fuse the
+  elementwise chains into 5 Triton kernels, at about 1 ms (6&times;).
+</p>
+<p>
+  It does not reach one kernel, and the reason is worth knowing: Inductor fuses pointwise
+  operations that share an <em>iteration space</em>. This step mixes per-environment values
+  (<code>[N]</code>: accelerations, flags, counters) with per-component rows (<code>[N, 4]</code>:
+  the stacked next state, the reset select). So it materializes the accelerations, the stacked
+  next state and <code>done</code> between kernels, and the step makes several passes over
+  memory. Recasting the step with broadcasting or with writes into column views did not help:
+  the second made functionalization emit scatter kernels instead.
+</p>
+
+<h3>2. vmap a single-environment step (JAX)</h3>
+<p>
+  <code>solution.jax.py</code> uses the gymnax idiom. It writes <code>step()</code> for one
+  environment, exactly as a CPU environment would (<code>where</code> instead of
+  <code>if</code>), and lets <code>jax.vmap</code> batch it. That keeps a GPU environment as
+  readable as a CPU one. XLA hits the same limitation as Inductor: the stack becomes a
+  concatenate fusion and the reset select another. That makes 4 kernels, at 0.7&ndash;1.3 ms.
+</p>
+
+<h3>3. One thread per environment, one pass over memory (CUDA)</h3>
+<p>
+  In <code>solution.cu</code>, each thread loads its state row, counter and action, evaluates the
+  dynamics in registers, and stores its outputs, all in a single kernel. A row is 16 contiguous,
+  16-byte-aligned bytes, so it is read with one <code>float4</code> load (<code>LDG.E.128</code> in
+  the SASS) and written with 128-bit stores. The kernel gets these instructions because the host
+  wrapper passes the <code>[N, 4]</code> float buffers as <code>float4</code> arrays, which is safe
+  because PyTorch allocations are 256-byte aligned. The four components are then the
+  <code>.x</code>, <code>.y</code>, <code>.z</code> and <code>.w</code> fields of one
+  <code>float4</code> held in registers.
+</p>
+<p>
+  An honest measurement: in this kernel, <code>float4</code> rows are <em>not</em> faster than
+  four scalar loads per row (both CUDA variants ran in 0.33 ms). A warp's four scalar loads touch
+  the same 512 bytes, so L1 serves the later ones and DRAM traffic is identical. The kernel is
+  limited by DRAM bandwidth, not by how many memory instructions it issues. Vectorized access cuts
+  the instruction count by 4&times;, which pays off in kernels that are issue-bound or whose rows
+  fall out of L1 before they are reused. It is the right default, but here it is not where the
+  time goes.
+</p>
+
+<h3>4. A branch-free reset that reads only what it needs</h3>
+<p>
+  A CPU vector env resets with <code>if done: reset()</code>. On the GPU, every thread computes the
+  next state and <em>selects</em> the reset row where the episode ended, so no code path depends
+  on <code>done</code>. The selected-away operand does not even have to be loaded. In CUDA,
+  <code>if (done) out = reset_states[n];</code> compiles to a single predicated
+  <code>@P LDG.E.128</code>, with no branch: threads whose predicate is false issue no memory
+  request, so rows of running environments are never read. That saves about 59 MB of the 344 MB
+  and 15% of the runtime (0.39 &rarr; 0.33 ms), and brings the kernel close to the ~0.30 ms
+  practical floor.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 that other work was sharing.
+  The shipped solutions were timed by <code>scripts/validate.py</code>, and the variants by
+  <code>scripts/run_solution.py --mode submit</code> (the same runner). Ranges span two runs, and
+  speedups are relative to the middle of the reference's range (5.7 ms). The multi-kernel
+  solutions are the most sensitive to the other work on the GPU. In one validation run, the CUDA
+  kernel itself measured 0.55 ms while that work saturated the GPU; every other run put it at
+  0.32&ndash;0.33 ms.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, ~50 kernels)</td><td>5.3&ndash;6.2 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch eager, float32 (variant)</td><td>1.8&ndash;2.5 ms</td><td>~3&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code> (5 fused kernels)</td><td>0.91&ndash;1.06 ms</td><td>~6&times;</td></tr>
+    <tr><td>JAX: <code>vmap</code> of a single-environment step (4 fusions)</td><td>0.74&ndash;1.27 ms</td><td>5&ndash;8&times;</td></tr>
+    <tr><td>CUDA, reset rows always loaded (variant)</td><td>0.39 ms</td><td>15&times;</td></tr>
+    <tr><td>CUDA, four scalar loads per row (variant)</td><td>0.33 ms</td><td>17&times;</td></tr>
+    <tr><td>CUDA: one thread per environment, <code>float4</code>, predicated reset</td><td>0.33 ms</td><td>17&times;</td></tr>
+    <tr><td>Bandwidth floor (285 MB at ~1,000 GB/s)</td><td>0.29 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The speedup is bounded by the reference rather than by the kernels: the reference is a clean,
+  vectorized float64 definition, so it is only about 20&times; off the bandwidth floor to begin
+  with. The comparison that motivates GPU simulators is the CPU. On this machine, Gymnasium's own
+  NumPy <code>CartPoleVectorEnv</code> steps 20&ndash;36 million environments per second, before
+  any copy of the observations to the GPU. The CUDA kernel steps about 13 billion, roughly
+  400&times; more.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Euler order.</strong> Gymnasium's default <code>"euler"</code> integrator advances the
+    positions with the <em>old</em> velocities. Updating the velocities first (its
+    <code>"semi-implicit euler"</code> option) is a different, also stable-looking, simulator.
+  </li>
+  <li>
+    <strong>Constants.</strong> <code>length</code> = 0.5 is <em>half</em> the pole, and the angle
+    threshold is 12&deg; in radians, \(12 \cdot 2\pi / 360 \approx 0.20943951\), to full
+    precision. Tests catch a full-length pole, a threshold of 12, a rounded threshold (0.2094 or
+    0.21), and the reversed action convention (action 0 pushing right).
+  </li>
+  <li>
+    <strong>Test the next state, on both sides.</strong> Termination looks at
+    \((x', \theta')\), not at the state the step started from, and uses \(|x'| \gt 2.4\), not
+    \(x' \gt 2.4\). Near-miss environments in the tests start on a threshold and move inward.
+  </li>
+  <li>
+    <strong>Terminated wins.</strong> Gymnasium's <code>TimeLimit</code> sets
+    <code>truncated</code> whenever the step limit is reached, even on a terminating step.
+    A learner that bootstraps on <code>truncated</code> would then add \(\gamma V\) of a state
+    where the pole has already fallen. Here, as in SB3's <code>TimeLimit.truncated</code>, the two
+    flags are exclusive.
+  </li>
+  <li>
+    <strong>Off-by-one on the time limit.</strong> <code>steps</code> counts the steps already
+    taken, so this step is number <code>steps + 1</code>, and the episode is truncated when that
+    reaches <code>max_steps</code>.
+  </li>
+  <li>
+    <strong>Keep the pre-reset state.</strong> <code>final_state</code> is where the episode
+    ended, needed to bootstrap truncated episodes
+    (<a href="https://arxiv.org/abs/1712.00378">Pardo et al.</a>). Returning the reset state there
+    silently bootstraps from the <em>next</em> episode's start. Reset both kinds of ending, and
+    reset the counter to 0.
+  </li>
+  <li>
+    <strong>Host syncs.</strong> The CPU-style
+    <code>if done.any(): state[done] = reset_states[done]</code> forces two device-to-host
+    synchronizations per step (the <code>any</code> and the boolean-mask indexing). Use
+    <code>torch.where</code>.
+  </li>
+  <li>
+    <strong>Thresholds and rounding.</strong> A float32 next position can land on the other side of
+    a threshold than the exact one. The checker accepts either flag within 10<sup>&minus;5</sup>
+    of a threshold, as long as the reset that follows is consistent. There is no need for float64.
+  </li>
+</ul>

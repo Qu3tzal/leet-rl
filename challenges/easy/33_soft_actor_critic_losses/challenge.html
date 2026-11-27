@@ -1,0 +1,144 @@
+<p>
+  Compute the three losses of one Soft Actor-Critic (SAC) update with automatic temperature
+  tuning. SAC is an off-policy actor-critic: like DDPG it learns a Q-function from a replay buffer
+  and trains the policy to maximize it, but it adds an entropy bonus to the reward
+  (maximum-entropy RL) so the policy keeps exploring. It also uses the twin critics of TD3
+  (borrowed from double Q-learning): the target is the minimum of two Q-functions, trained side by
+  side from different initializations, which stops the policy from exploiting the noise in a
+  single critic and driving its estimates up. Offline methods build on it: CQL is SAC with a conservative penalty on the critic.
+  At every SAC step, a minibatch is sampled from the replay buffer and passed through the critics,
+  the target critics and the policy. Their outputs then feed three losses, one per optimizer: the
+  critics, the actor, and the temperature \(\alpha\) that weighs the entropy bonus. Here those
+  network outputs are given, and you compute the soft Bellman targets and the three loss values.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(q1, q2, q1_next_target, q2_next_target, next_log_probs, q1_pi, q2_pi, log_probs_pi, rewards, dones, log_alpha, targets, critic_loss, actor_loss, alpha_loss, target_entropy, gamma, B)</code> with the signature unchanged</li>
+  <li>Write the soft Bellman targets into <code>targets</code> (shape <code>[B]</code>) and the three losses into <code>critic_loss</code>, <code>actor_loss</code> and <code>alpha_loss</code> (shape <code>[1]</code> each)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  Transition \(i\) of the minibatch is \((s_i, a_i, r_i, s'_i, d_i)\) from the replay buffer. All
+  vectors have length <code>B</code>:
+</p>
+<ul>
+  <li><code>q1</code>, <code>q2</code>: the two critics at the stored pair, \(Q_1(s_i, a_i)\) and \(Q_2(s_i, a_i)\)</li>
+  <li><code>q1_next_target</code>, <code>q2_next_target</code>: the two <em>target</em> critics at the next state, \(\bar Q_1(s'_i, a'_i)\) and \(\bar Q_2(s'_i, a'_i)\), where \(a'_i \sim \pi(\cdot \mid s'_i)\) is a fresh action from the current policy</li>
+  <li><code>next_log_probs</code>: \(\log \pi(a'_i \mid s'_i)\)</li>
+  <li><code>q1_pi</code>, <code>q2_pi</code>: the two critics at a reparameterized policy action \(\tilde a_i \sim \pi(\cdot \mid s_i)\), \(Q_1(s_i, \tilde a_i)\) and \(Q_2(s_i, \tilde a_i)\)</li>
+  <li><code>log_probs_pi</code>: \(\log \pi(\tilde a_i \mid s_i)\). Log-densities of continuous actions can be positive (densities above 1).</li>
+  <li><code>rewards</code>: \(r_i\); <code>dones</code>: \(d_i = 1\) when \(s'_i\) is terminal (the episode
+    <em>terminated</em>; a time-limit truncation is stored as 0 and bootstrapped as usual)</li>
+  <li><code>log_alpha</code>: one number, the learned log-temperature; \(\alpha = e^{\texttt{log_alpha}[0]}\)</li>
+  <li><code>target_entropy</code>: the entropy target \(\bar{\mathcal H}\), usually \(-\dim(\mathcal A)\); <code>gamma</code>: the discount \(\gamma\)</li>
+</ul>
+<p>The outputs are:</p>
+
+\[
+y_i = r_i + \gamma \, (1 - d_i) \Big( \min\big(\bar Q_1(s'_i, a'_i), \bar Q_2(s'_i, a'_i)\big) - \alpha \log \pi(a'_i \mid s'_i) \Big)
+\]
+
+\[
+\text{critic_loss} = \frac{1}{B} \sum_{i} \big(Q_1(s_i, a_i) - y_i\big)^2 + \frac{1}{B} \sum_{i} \big(Q_2(s_i, a_i) - y_i\big)^2
+\]
+
+\[
+\text{actor_loss} = \frac{1}{B} \sum_{i} \Big( \alpha \log \pi(\tilde a_i \mid s_i) - \min\big(Q_1(s_i, \tilde a_i), Q_2(s_i, \tilde a_i)\big) \Big)
+\]
+
+\[
+\text{alpha_loss} = \frac{1}{B} \sum_{i} -\alpha \big( \log \pi(\tilde a_i \mid s_i) + \bar{\mathcal H} \big)
+\]
+
+<p>Conventions, all of which the tests check:</p>
+<ul>
+  <li>
+    The mask \(1 - d_i\) covers the whole soft value of \(s'_i\), the entropy term included, so the
+    target of a terminal transition is exactly \(r_i\). Terminal transitions still count in all three
+    losses: only the bootstrap is masked.
+  </li>
+  <li>
+    The minimum is taken per transition, over the two critics. It is a minimum, not a maximum or an
+    average.
+  </li>
+  <li>
+    The critic loss is the <em>sum</em> of the two critics' mean squared errors, without a factor
+    \(\tfrac12\), as in CleanRL. The paper's \(J_Q\) and SB3 include the \(\tfrac12\), which only
+    rescales the critics' gradient.
+  </li>
+  <li>
+    The temperature loss is CleanRL's, which is also the paper's objective
+    \(J(\alpha) = \mathbb E[-\alpha \log \pi - \alpha \bar{\mathcal H}]\): the factor is
+    \(\alpha = e^{\texttt{log_alpha}}\). SB3 multiplies \(\texttt{log_alpha}\) instead,
+    \(-\texttt{log_alpha} \cdot (\log \pi + \bar{\mathcal H})\). Both give gradients of the same
+    sign and the same fixed point (mean entropy \(= \bar{\mathcal H}\)), but SB3's gradient
+    \(-(\overline{\log \pi} + \bar{\mathcal H})\) is not scaled by \(\alpha\), and the two loss
+    values differ. The temperature loss reuses the actor's samples \(\tilde a_i\), as SB3 does
+    (CleanRL draws a fresh sample after the actor step).
+  </li>
+  <li>
+    Only values are checked here, but in a real update each loss has detached terms, and they decide
+    what each loss trains. \(y_i\) is a constant computed without gradient (target critics, next
+    action and \(\alpha\) all detached). In the actor loss, \(\alpha\) is a constant and the
+    gradient reaches the policy through \(\log \pi(\tilde a_i \mid s_i)\) and, by
+    reparameterization, through the critics' inputs. The critics are not updated by this loss. In the
+    temperature loss, \(\log \pi + \bar{\mathcal H}\) is a constant and only
+    \(\texttt{log_alpha}\) gets a gradient,
+    \(-\alpha (\overline{\log \pi} + \bar{\mathcal H})\). So \(\alpha\) grows when the policy's entropy
+    \(-\overline{\log \pi}\) falls below \(\bar{\mathcal H}\), and shrinks when it is above.
+  </li>
+  <li>The scalars <code>gamma</code> and <code>target_entropy</code> are float32 values.</li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>gamma</code> = 0.5, <code>target_entropy</code> = &minus;1 and
+  <code>log_alpha</code> = [&minus;0.6931472] (so \(\alpha = 0.5\)):
+</p>
+<pre>
+q1             = [2.0, 0.0, -1.0, 1.5]
+q2             = [3.0, 0.5, -2.0, 1.0]
+q1_next_target = [2.0, 1.0,  5.0, -1.0]
+q2_next_target = [3.0, 0.0,  4.0, -2.0]
+next_log_probs = [-2.0, 1.0, 0.5, 0.0]
+q1_pi          = [1.0, 2.0, -0.5, 0.0]
+q2_pi          = [1.5, 1.0, -1.0, 0.5]
+log_probs_pi   = [-1.0, 0.5, 1.5, -3.0]
+rewards        = [1.0, 0.5, -1.0, 2.0]
+dones          = [0, 0, 1, 0]
+</pre>
+<p>Output:</p>
+<pre>
+targets     = [2.5, 0.25, -1.0, 1.0]
+critic_loss = [0.46875]
+actor_loss  = [-0.5]
+alpha_loss  = [0.75]
+</pre>
+<p>
+  Transition 0: \(\min(2, 3) - 0.5 \cdot (-2) = 3\), so \(y_0 = 1 + 0.5 \cdot 3 = 2.5\).
+  Transition 2 is terminal, so \(y_2 = r_2 = -1\) despite its large next values. The critic loss is
+  \((0.25 + 0.0625 + 0 + 0.25)/4 + (0.25 + 0.0625 + 1 + 0)/4 = 0.46875\). The mean log-probability is
+  \(-0.5\) and the mean of \(\min(Q_1, Q_2)\) at the policy's actions is \(0.25\), so the actor loss is
+  \(0.5 \cdot (-0.5) - 0.25 = -0.5\) and the temperature loss \(-0.5 \cdot (-0.5 - 1) = 0.75\). The SB3
+  form would give \(0.6931 \cdot (-1.5) = -1.04\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 8,388,608</li>
+  <li>0 &le; <code>gamma</code> &le; 1 and &minus;12 &le; <code>log_alpha</code> &le; 4</li>
+  <li>All float inputs are float32 with magnitude at most 100; <code>dones</code> is uint8 (0 or 1)</li>
+  <li>Performance is measured with <code>B</code> = 4,194,304, <code>gamma</code> = 0.99, <code>log_alpha</code> = &minus;1.5, <code>target_entropy</code> = &minus;6</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1801.01290">Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor, Haarnoja et al. (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1812.05905">Soft Actor-Critic Algorithms and Applications, Haarnoja et al. (2018)</a>: automatic temperature tuning and twin critics</li>
+  <li><a href="https://arxiv.org/abs/1802.09477">Addressing Function Approximation Error in Actor-Critic Methods (TD3), Fujimoto et al. (2018)</a>: clipped double Q-learning</li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/sac_continuous_action.py">CleanRL <code>sac_continuous_action.py</code></a> and <a href="https://github.com/DLR-RM/stable-baselines3/blob/master/stable_baselines3/sac/sac.py">Stable-Baselines3 <code>sac.py</code></a>: the two loss conventions compared above</li>
+  <li><a href="https://spinningup.openai.com/en/latest/algorithms/sac.html">OpenAI Spinning Up: Soft Actor-Critic</a></li>
+</ul>

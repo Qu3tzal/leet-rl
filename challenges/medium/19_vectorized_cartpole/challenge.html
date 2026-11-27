@@ -1,0 +1,127 @@
+<p>
+  Simulate one step of <code>N</code> CartPole environments in parallel, with automatic reset. Every
+  on-policy loop (PPO, A2C) alternates between stepping a batch of environments and learning from
+  the transitions. For simple simulators, a CPU vector env spends nearly all its time in Python
+  overhead and in copying observations to the GPU. GPU-vectorized simulators (Isaac Gym, Brax,
+  gymnax) avoid both by running thousands of environments as one kernel, right next to the policy.
+  Each environment's step is independent, so the whole batch is one elementwise update. Finished
+  episodes restart on the same step, but the state they ended in is kept, because a truncated
+  episode must still bootstrap from its value.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(state, steps, actions, reset_states, final_state, rewards, terminated, truncated, max_steps, N)</code> with the signature unchanged</li>
+  <li>Write the next state of every environment (before any reset) into <code>final_state</code>, the rewards into <code>rewards</code> and the episode-end flags into <code>terminated</code> and <code>truncated</code></li>
+  <li>Update <code>state</code> and <code>steps</code> in place: they become the state and step counter that the next call will see</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The physics and constants are exactly those of Gymnasium's <code>CartPole-v1</code>. Row
+  <code>n</code> of <code>state</code> (shape <code>[N, 4]</code>, row-major) is
+  \((x, \dot x, \theta, \dot\theta)\): cart position (m), cart velocity (m/s), pole angle from
+  vertical (rad) and angular velocity (rad/s). <code>steps[n]</code> counts the steps already taken
+  in the current episode. With gravity \(g = 9.8\), cart mass \(m_c = 1.0\), pole mass
+  \(m_p = 0.1\), <em>half</em> pole length \(l = 0.5\) and time step \(\tau = 0.02\) s, action
+  <code>actions[n]</code> = 1 pushes right with force \(F = +10\) and action 0 pushes left with
+  \(F = -10\). Then:
+</p>
+
+\[
+\text{temp} = \frac{F + m_p l \, \dot\theta^2 \sin\theta}{m_c + m_p}, \qquad
+\ddot\theta = \frac{g \sin\theta - \cos\theta \cdot \text{temp}}
+                   {l \left( \frac{4}{3} - \frac{m_p \cos^2\theta}{m_c + m_p} \right)}, \qquad
+\ddot x = \text{temp} - \frac{m_p l \, \ddot\theta \cos\theta}{m_c + m_p}
+\]
+
+<p>
+  The integrator is explicit Euler (Gymnasium's default <code>"euler"</code>). Both positions
+  advance with the <em>old</em> velocities:
+</p>
+
+\[
+x' = x + \tau \dot x, \qquad \dot x' = \dot x + \tau \ddot x, \qquad
+\theta' = \theta + \tau \dot\theta, \qquad \dot\theta' = \dot\theta + \tau \ddot\theta
+\]
+
+<p>For every environment:</p>
+<ul>
+  <li><code>final_state[n]</code> \(= (x', \dot x', \theta', \dot\theta')\) and <code>rewards[n]</code> = 1.0 (also on the step that ends an episode)</li>
+  <li><code>terminated[n]</code> = 1 if \(|x'| \gt 2.4\) or \(|\theta'| \gt 12 \cdot 2\pi / 360 \approx 0.20943951\), else 0 (strict inequalities, angles in radians)</li>
+  <li><code>truncated[n]</code> = 1 if the episode did not terminate and <code>steps[n] + 1</code> &ge; <code>max_steps</code>, else 0. <strong>Terminated wins</strong>: the two flags are never both 1</li>
+  <li>If either flag is 1, the episode is over: <code>state[n]</code> becomes <code>reset_states[n]</code> (pre-sampled initial states) and <code>steps[n]</code> becomes 0. Otherwise <code>state[n]</code> becomes <code>final_state[n]</code> and <code>steps[n]</code> becomes <code>steps[n] + 1</code></li>
+</ul>
+<p>
+  This is the same-step autoreset of SB3's <code>VecEnv</code>, gymnax and Brax.
+  <code>final_state</code> is what SB3 stores as <code>terminal_observation</code>. Gymnasium's own
+  <code>TimeLimit</code> raises <code>truncated</code> even on a terminating step. Here, as in SB3's
+  <code>TimeLimit.truncated</code>, <code>truncated</code> = 1 means exactly "bootstrap from the
+  value of <code>final_state</code>".
+</p>
+<p>
+  Termination is a threshold test, so float32 rounding can flip it when \(|x'|\) or \(|\theta'|\)
+  is within rounding error of its threshold. For an environment whose exact \(|x'|\) or
+  \(|\theta'|\) lies within \(10^{-5}\) of its threshold, and which is not more than \(10^{-5}\)
+  past the other threshold, either value of <code>terminated</code> is accepted, provided that
+  <code>truncated</code>, <code>state</code> and <code>steps</code> follow from it.
+</p>
+
+<h2>Example</h2>
+<p>With <code>N</code> = 4 and <code>max_steps</code> = 500:</p>
+
+\[
+\text{state} = \begin{bmatrix} 0 & 0 & 0 & 0 \\ 0.1 & 0.5 & 0.2 & 1 \\ -1 & -0.5 & -0.05 & 0.3 \\ -2.39 & -1 & 0 & 0 \end{bmatrix}, \quad
+\text{reset_states} = \begin{bmatrix} 0.01 & -0.02 & 0.03 & -0.04 \\ -0.01 & 0.02 & -0.03 & 0.04 \\ 0.02 & 0.01 & -0.02 & -0.01 \\ -0.03 & 0.03 & 0.01 & 0.02 \end{bmatrix}
+\]
+
+<pre>
+steps   = [0, 41, 499, 499]
+actions = [1, 0, 1, 0]
+</pre>
+
+<p>Outputs (rounded to 6 decimals):</p>
+
+\[
+\text{final_state} = \begin{bmatrix} 0 & 0.195122 & 0 & -0.292683 \\ 0.11 & 0.302849 & 0.22 & 1.348241 \\ -1.01 & -0.304202 & -0.044 & -0.008023 \\ -2.41 & -1.195122 & 0 & 0.292683 \end{bmatrix}, \quad
+\text{state} = \begin{bmatrix} 0 & 0.195122 & 0 & -0.292683 \\ -0.01 & 0.02 & -0.03 & 0.04 \\ 0.02 & 0.01 & -0.02 & -0.01 \\ -0.03 & 0.03 & 0.01 & 0.02 \end{bmatrix}
+\]
+
+<pre>
+rewards    = [1.0, 1.0, 1.0, 1.0]
+terminated = [0, 1, 0, 1]
+truncated  = [0, 0, 1, 0]
+steps      = [1, 0, 0, 0]
+</pre>
+
+<p>
+  Environment 0 starts at rest: \(\sin\theta = 0\), so \(\tau\ddot x = 8/41\) and
+  \(\tau\ddot\theta = -12/41\), and nothing ends. Environment 1 terminates on the angle
+  (\(\theta' = 0.22\)). Environment 2 takes its 500th step and is truncated. Environment 3 also
+  takes its 500th step, but it leaves the track (\(x' = -2.41\)): terminated wins, so
+  <code>truncated</code> = 0. Environments 1&ndash;3 restart from their row of
+  <code>reset_states</code>, and <code>final_state</code> keeps where they ended.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 8,388,608 and 1 &le; <code>max_steps</code> &le; 100,000</li>
+  <li>0 &le; <code>steps[n]</code> &lt; <code>max_steps</code> and <code>actions[n]</code> &isin; {0, 1}</li>
+  <li>The current state is never past a threshold (it would have been reset): \(|x| \le 2.4\), \(|\theta| \le 0.2094\), \(|\dot x| \le 5\) and \(|\dot\theta| \le 5\). Every component of <code>reset_states</code> lies in [&minus;0.05, 0.05], as Gymnasium samples them</li>
+  <li><code>state</code>, <code>reset_states</code>, <code>final_state</code> and <code>rewards</code> are float32; <code>steps</code> and <code>actions</code> are int32; <code>terminated</code> and <code>truncated</code> are uint8 (0 or 1)</li>
+  <li>Float outputs are compared with an absolute and relative tolerance of 10<sup>&minus;5</sup>; flags and step counters must match exactly (up to the threshold rule above)</li>
+  <li>Performance is measured with <code>N</code> = 4,194,304, <code>max_steps</code> = 500</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://ieeexplore.ieee.org/document/6313077">Neuronlike Adaptive Elements That Can Solve Difficult Learning Control Problems, Barto, Sutton &amp; Anderson (1983)</a>: the cart-pole task</li>
+  <li><a href="https://coneural.org/florian/papers/05_cart_pole.pdf">Correct Equations for the Dynamics of the Cart-Pole System, Florian (2007)</a>: the derivation Gymnasium cites</li>
+  <li><a href="https://github.com/Farama-Foundation/Gymnasium/blob/main/gymnasium/envs/classic_control/cartpole.py">Gymnasium's <code>cartpole.py</code></a>: the reference physics, and a NumPy <code>CartPoleVectorEnv</code></li>
+  <li><a href="https://arxiv.org/abs/1712.00378">Time Limits in Reinforcement Learning, Pardo et al. (2018)</a>: why truncated episodes must bootstrap from their final state</li>
+  <li><a href="https://arxiv.org/abs/2108.10470">Isaac Gym: High Performance GPU-Based Physics Simulation For Robot Learning, Makoviychuk et al. (2021)</a></li>
+  <li><a href="https://arxiv.org/abs/2106.13281">Brax: A Differentiable Physics Engine for Large Scale Rigid Body Simulation, Freeman et al. (2021)</a></li>
+  <li><a href="https://github.com/RobertTLange/gymnax">gymnax</a>: classic-control environments in JAX, stepped with <code>vmap</code></li>
+  <li><a href="https://stable-baselines3.readthedocs.io/en/master/guide/vec_envs.html">Stable-Baselines3 vectorized environments</a>: <code>terminal_observation</code> and <code>TimeLimit.truncated</code></li>
+</ul>

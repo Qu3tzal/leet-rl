@@ -1,0 +1,93 @@
+<p>
+  Compute n-step bootstrapped TD targets for a batch of transitions sampled from a circular replay
+  buffer. DQN-family agents (Rainbow, Ape-X, R2D2) train \(Q(s, a)\) by regression on targets
+  drawn from replay: instead of the one-step target \(r + \gamma \max_a Q_{\text{target}}(s', a)\),
+  an n-step target adds up the next \(n\) discounted rewards before bootstrapping. Reward
+  information then travels back \(n\) steps per update instead of one, and the Rainbow ablations
+  rank multi-step returns among its two most important components. Every update samples a batch
+  of start slots, and the target computation is a pure gather: each sample reads a short window of
+  consecutive transitions from a buffer far larger than the GPU's caches.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(rewards, dones, bootstrap_q, indices, targets, n, gamma, C, B)</code> with the signature unchanged</li>
+  <li>Write the target of sample <code>b</code> into <code>targets[b]</code>, for all <code>B</code> samples</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The buffer has <code>C</code> slots. Slot <code>i</code> holds one transition
+  \((s_i, a_i, r_i, s_{i+1})\): its reward <code>rewards[i]</code>, its done flag
+  <code>dones[i]</code>, and <code>bootstrap_q[i]</code> \(= \max_a Q_{\text{target}}(s_{i+1}, a)\),
+  the value of the state reached <em>after</em> it. (A real agent would compute these values with a
+  target-network forward pass on the sampled next states. Here they are given for every slot, so the
+  problem is the gather itself.) <code>dones[i] = 1</code> means the episode ended with this
+  transition: \(s_{i+1}\) is terminal, <code>bootstrap_q[i]</code> must not be used, and the next
+  slot belongs to a new episode. Every done is a termination; there is no separate truncation flag.
+</p>
+<p>
+  The buffer is a ring: slot 0 follows slot <code>C</code> &minus; 1. The sampler guarantees that the
+  <code>n</code> slots of every window hold consecutive transitions of the same buffer pass (no window
+  straddles the write pointer, where the newest transition sits next to the oldest), so you never
+  need to know where the write pointer is. Sample <code>b</code> starts at slot
+  \(i = \text{indices}[b]\). Writing \(p_k = (i + k) \bmod C\) for its <code>k</code>-th slot,
+  \(r\), \(d\), \(q\) for <code>rewards</code>, <code>dones</code>, <code>bootstrap_q</code>:
+</p>
+
+\[
+\text{targets}_b = \sum_{k=0}^{n-1} \gamma^k \Big(\prod_{j \lt k} (1 - d_{p_j})\Big) r_{p_k}
+\; + \; \gamma^n \Big(\prod_{j \lt n} (1 - d_{p_j})\Big) \, q_{p_{n-1}}
+\]
+
+<p>
+  In words: rewards accumulate up to <em>and including</em> the first done of the window, nothing
+  after it counts, and the target bootstraps from \(q_{p_{n-1}}\) (the value of the state after the
+  window's last transition, \(s_{i+n}\)) only if the window holds no done at all. If the first done
+  is at step \(K\), the target is \(\sum_{k=0}^{K} \gamma^k r_{p_k}\). Note that
+  \(\gamma^0 = 1\), also for \(\gamma = 0\). With <code>n</code> = 1 this is the one-step DQN target
+  \(r_i + \gamma (1 - d_i) \, q_i\). Samples are drawn with replacement, so <code>indices</code> may
+  repeat.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>C</code> = 8, <code>B</code> = 4, <code>n</code> = 3 and <code>gamma</code> = 0.5:
+</p>
+<pre>
+rewards     = [1.0, 2.0, -1.0, 0.5, 3.0, 1.0, -2.0, 4.0]
+dones       = [0, 0, 1, 0, 0, 0, 0, 0]
+bootstrap_q = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+indices     = [7, 1, 2, 4]
+
+targets     = [7.5, 1.5, -1.0, 11.75]
+</pre>
+<ul>
+  <li>Sample 0 wraps around: slots 7, 0, 1, no done, so it bootstraps from \(q_1\):
+    \(4 + 0.5 \cdot 1 + 0.25 \cdot 2 + 0.125 \cdot 20 = 7.5\).</li>
+  <li>Sample 1 reads slots 1, 2, 3 and meets a done at slot 2: \(2 + 0.5 \cdot (-1) = 1.5\).
+    The reward of slot 3 and the bootstrap are ignored.</li>
+  <li>Sample 2 starts on the done: its target is just \(r_2 = -1\).</li>
+  <li>Sample 3 reads slots 4, 5, 6: \(3 + 0.5 \cdot 1 + 0.25 \cdot (-2) + 0.125 \cdot 70 = 11.75\).</li>
+</ul>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>C</code> &le; 33,554,432, 1 &le; <code>B</code> &le; 4,194,304, 1 &le; <code>n</code> &le; min(64, <code>C</code>)</li>
+  <li>0 &le; <code>gamma</code> &le; 1</li>
+  <li>0 &le; <code>indices[b]</code> &lt; <code>C</code>, and the <code>n</code> slots from each start hold consecutive transitions (see above)</li>
+  <li><code>rewards</code> and <code>bootstrap_q</code> are finite float32, <code>dones</code> is uint8 (0 or 1), <code>indices</code> is int32</li>
+  <li>Outputs are compared to a float64 reference with a tolerance of 5e-5 (absolute and relative)</li>
+  <li>Performance is measured with <code>C</code> = 16,777,216, <code>B</code> = 1,048,576, <code>n</code> = 5, <code>gamma</code> = 0.99, and a done probability of 0.01 per transition</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton &amp; Barto (2018), chapter 7: n-step bootstrapping</a></li>
+  <li><a href="https://arxiv.org/abs/1312.5602">Playing Atari with Deep Reinforcement Learning, Mnih et al. (2013)</a></li>
+  <li><a href="https://arxiv.org/abs/1710.02298">Rainbow: Combining Improvements in Deep Reinforcement Learning, Hessel et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1803.00933">Distributed Prioritized Experience Replay (Ape-X), Horgan et al. (2018)</a></li>
+  <li><a href="https://openreview.net/forum?id=r1lyTjAqYX">Recurrent Experience Replay in Distributed Reinforcement Learning (R2D2), Kapturowski et al. (2019)</a></li>
+  <li><a href="https://github.com/google/dopamine/blob/master/dopamine/tf/replay_memory/circular_replay_buffer.py">Dopamine's circular replay buffer</a>: <code>sample_transition_batch</code> computes the same n-step returns (<code>update_horizon</code>), stopping after the first terminal</li>
+</ul>

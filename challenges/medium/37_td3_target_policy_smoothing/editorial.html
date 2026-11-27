@@ -1,0 +1,184 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: compare what the reference writes with what the problem needs</summary>
+  <p>
+    The inputs and the output of the performance test add up to under 7 MB. Every hidden
+    activation \([B, H]\) of every network is 67 MB, and the reference writes and reads back
+    several of them for each network. How much of that traffic is necessary?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the concatenation is a sum</summary>
+  <p>
+    \([s', a']\, W_1 = s' W_1[{:}S] + a' W_1[S{:}]\). The critics never need the concatenated
+    input, and their state halves do not depend on the action at all: they can be computed
+    while the action is still unknown, or in the same pass over \(s'\) as the actor.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: a hidden unit is used once, right after it is computed</summary>
+  <p>
+    Each output of the second layer is a sum over hidden units. So a tile of transitions can walk
+    the hidden layer a chunk at a time: compute the chunk's activations, apply relu, add their
+    contribution to the outputs, and move on. No activation ever needs to leave the chip, and
+    the only thing written to memory is the \([B]\) targets.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: once fused, it is compute-bound</summary>
+  <p>
+    Count the multiply-adds: about 18,000 per transition. With nothing materialized, the FMA
+    units are the bottleneck, so count how many FMAs each weight load feeds: a weight read once
+    and applied to several transitions held in registers costs less than one read per
+    transition. Keep the arithmetic in true float32: TF32 tensor cores are only ~1e-3 accurate.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference evaluates the three networks the way a training script does, one PyTorch
+  operation at a time: 28 kernels per call. A profile of the performance test shows where its
+  ~1.25 ms goes. About 0.9 ms is spent in elementwise kernels: the bias additions (a broadcast
+  over a \([B, H]\) tensor), the relus, tanh and clips. The matrix products take only ~0.3 ms.
+  Each \([65{,}536, 256]\) float32 activation is 67 MB. For each of the three networks, the
+  reference writes \(x W\), reads it to add the bias, writes that, reads it for the relu, writes
+  the result and reads it again in the next layer: about 0.4 GB per network, or 1.2 GB per call.
+  The matrix products themselves are inefficient too: with \(K = S + D = 23\) they do very little
+  arithmetic per output element, so they are bound by writing their \([B, H]\) outputs.
+</p>
+<p>
+  The problem itself is small. The inputs and outputs are \(B (4S + 4D + 4 + 1) + 4B\) bytes plus
+  76 KB of weights: <strong>6.7 MB</strong>, or 6.7 &micro;s at the RTX 4090's ~1,000 GB/s.
+  The arithmetic is \(B\,[SH + HD + 2((S + D)H + H)] = 65{,}536 \times 18{,}176 = 1.19\) billion
+  FMAs, or 2.4 GFLOP: <strong>29 &micro;s</strong> at 82.6 TFLOP/s of float32 FMA. Once nothing
+  is materialized, the problem is compute-bound, and 29 &micro;s is the floor. TF32 tensor cores
+  would not raise it: on this GPU their dense throughput is the same 82.6 TFLOP/s, and they are
+  not accurate enough anyway.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Let a compiler fuse the elementwise work (PyTorch, JAX)</h3>
+<p>
+  <code>solution.pytorch.py</code> wraps the plain math in <code>torch.compile</code>. Inductor
+  keeps cuBLAS for the matrix products and fuses everything else: bias and relu become one pass
+  after each first layer. The actor's tanh, the noise clip, the action clip and the concatenation
+  become one small kernel. Both critics' output layers, the minimum and the TD target become a
+  single reduction kernel that reads each critic's activations once. That is 8 kernels instead of
+  28, and about 3&times; faster. Writing the output layer as <code>(h * w2).sum(1)</code> rather
+  than a matrix-vector product is what lets Inductor fuse it with the relu.
+  <code>dynamic=True</code> compiles one graph for every test shape instead of one per shape.
+</p>
+<p>
+  <code>solution.jax.py</code> is the same computation under <code>jax.jit</code>, with the
+  idiomatic way to write twin critics: stack their parameters and <code>vmap</code> one critic
+  over the stack. XLA fuses about as much as Inductor and lands close to it. Both stop at
+  the same wall: each matrix product writes its \([B, H]\) output to memory, and the next kernel
+  reads it back. That is about 400 MB, or 0.4 ms, for any approach that materializes the
+  activations.
+</p>
+
+<h3>2. One kernel for all three networks (CUDA)</h3>
+<p>
+  <code>solution.cu</code> computes the whole target in one kernel that streams each transition
+  through the networks 64 hidden units at a time, as in Hint 3. Each thread owns whole
+  transitions and loads their \(s'\) into registers once. For the actor, a chunk's
+  \(s' W_1 + b_1\) is computed four hidden units at a time, and each unit goes through relu and
+  is immediately multiplied into a register accumulator of length \(D\) for the pre-tanh
+  \(\mu'\). After the loop, tanh and the two clips leave the smoothed action \(a'\) in registers
+  too. For the critics, each chunk computes \(s' W_1[{:}S] + a' W_1[S{:}] + b_1\) for both
+  critics from the same state and action registers, so the concatenation never exists, then
+  adds \(\mathrm{relu}(z) \cdot w_2\) to one running sum per critic. The minimum and the TD
+  target follow in registers. Memory sees the inputs, the weights (from L2) and the targets,
+  nothing else.
+</p>
+<p>
+  Weights are staged in shared memory 64 hidden units at a time, zero-filled past \(H\) so a
+  partial last chunk needs no special case. All threads of a block read the same weights at the
+  same moment (a broadcast), four hidden units per 128-bit load. The register arrays need
+  compile-time sizes, so the kernel is templated on bounds for \(S\) and \(D\). Its loops run to
+  the bound but exit at the runtime size: fully unrolled, every index stays static, nothing
+  spills, and the loops over state features spend no FMA on padding (rounding \(S = 17\) up
+  to 32 would waste almost half the state FMAs).
+</p>
+
+<h3>3. Feed the FMA units (CUDA)</h3>
+<p>
+  With nothing materialized, speed is about how many FMAs each instruction buys. A first
+  version of this kernel had one transition per thread, so each shared-memory load
+  fed only 4 FMAs, and it ran at ~100 &micro;s, limited by shared-memory throughput and latency
+  rather than the FMA units. Two transitions per thread make each
+  load feed 8 FMAs. That halves the number of row-owning threads, though, and \(B = 65{,}536\) is
+  only 512 transitions per SM to begin with. So the two threads of a lane pair share their
+  transitions and split each chunk's hidden units, then add their partial sums with one
+  <code>__shfl_xor_sync</code>. That puts it at about 2.6&times; the FMA floor and 17&times; the
+  reference. Two transitions per thread fit in registers for MuJoCo-sized problems
+  (\(S \le 32\), \(D \le 8\)); larger inputs fall back to one transition per thread.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, typical of several validation runs, measured on an RTX 4090:</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (28 kernels, every activation materialized)</td><td>1.27 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code> (8 kernels)</td><td>0.45 ms</td><td>2.8&times;</td></tr>
+    <tr><td>JAX: <code>jit</code> + <code>vmap</code> over the twin critics</td><td>0.55&ndash;0.7 ms</td><td>~2&times;</td></tr>
+    <tr><td>CUDA: fused, 2 transitions per thread, weights broadcast from shared memory</td><td>0.075 ms</td><td>17&times;</td></tr>
+    <tr><td>Compute floor (1.19 billion FMAs at 82.6 TFLOP/s)</td><td>0.029 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The times are wall-clock, launch included. Profiled alone, the CUDA kernel takes 63&ndash;68
+  &micro;s of GPU time; the rest is the launch, under 10 &micro;s. The machine is shared with
+  other work: one validation run measured the JAX solution at around 1 ms, so the table gives
+  typical runs rather than that outlier.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Two clips, in this order.</strong> The noise is clipped to \(\pm c\) <em>before</em>
+    it is added; the sum is then clipped to \(\pm a_{\max}\). Clipping \(\mu' + \varepsilon\) to
+    \(\pm c\), forgetting either clip, or clipping to \(\pm 1\) when \(a_{\max} \ne 1\) are all
+    caught by tests with large noise, a saturated actor and \(a_{\max} = 2.5\).
+  </li>
+  <li>
+    <strong>Noise units.</strong> Here the noise and <code>noise_clip</code> are already in
+    action units. CleanRL samples and clips the noise in units of the action scale, then multiplies
+    by <code>action_scale</code>. Doing that here scales the noise twice. Scaling only the clip
+    bound (to \(\pm c\, a_{\max}\)) is wrong too. The saturated-actor test (\(a_{\max} = 2.5\)) and
+    the Pendulum test (\(a_{\max} = 2\)) catch both.
+  </li>
+  <li>
+    <strong>The minimum, of two different critics.</strong> Bootstrapping from one critic is the
+    DDPG target, which overestimates. The maximum or the mean is not the clipped double-Q target.
+    Using critic 1's parameters for both is a common copy-paste bug. Tests offset one critic and
+    mix which critic is lower, row by row.
+  </li>
+  <li>
+    <strong>Which rows of <code>W1</code> are the action.</strong> The state comes first, as in
+    <code>torch.cat([s, a])</code>, and <code>torch.nn.Linear</code> stores its weight transposed
+    (<code>[out, in]</code>).
+  </li>
+  <li>
+    <strong>Terminations, not truncations.</strong> \((1 - d)\) masks the bootstrap only for
+    true terminal states. A replay buffer that stores <code>terminated or truncated</code> as the
+    done flag biases every time-limited episode.
+  </li>
+  <li>
+    <strong>Precision.</strong> Every operation here is continuous (relu, clip, min), so careful
+    float32 implementations agree to a fraction of the 1e-4 tolerance whatever order they sum
+    in. TF32 matrix products do not: TF32 keeps a 10-bit mantissa, so they are ~1e-3 off and
+    fail 12 of the 17 functional tests.
+    The runner keeps cuBLAS (PyTorch) and XLA (JAX) in true float32, and a hand-written kernel
+    must use float32 FMAs rather than TF32 tensor cores. (An approximate tanh, with relative
+    error ~2^-11, still passes, but it runs once per action and saves nothing.)
+  </li>
+  <li>
+    <strong>Performance traps.</strong> In a hand-written kernel, padding small dimensions to
+    powers of two wastes FMAs, and per-thread arrays indexed by runtime values are placed in
+    local memory instead of registers. One transition per thread leaves the shared-memory pipe
+    short, and two per thread without the lane-pair split leaves the SMs short of warps at this
+    batch size.
+  </li>
+</ul>

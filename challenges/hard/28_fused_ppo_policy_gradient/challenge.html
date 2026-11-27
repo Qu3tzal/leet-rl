@@ -1,0 +1,132 @@
+<p>
+  Compute PPO's clipped policy loss with its entropy bonus for a minibatch of discrete actions,
+  <em>and</em> the gradient of that loss with respect to the policy's logits, in closed form. This
+  is the inner step of every PPO update. Each of the epochs that PPO runs over a rollout splits it
+  into minibatches, and for each one the policy head turns logits into log-probabilities, compares
+  them with the log-probabilities the rollout was collected with, and backpropagates the clipped
+  objective. The gradient with respect to the logits is what then flows back into the network. A
+  fused PPO kernel computes the loss and that gradient in a single pass over the logits, instead
+  of the chain of saved intermediates that autograd builds.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(logits, actions, old_log_probs, advantages, loss, grad_logits, clip_eps, ent_coef, B, A)</code> with the signature unchanged</li>
+  <li>Write the scalar loss into <code>loss</code> (shape <code>[1]</code>) and its gradient with respect to <code>logits</code> into <code>grad_logits</code> (shape <code>[B, A]</code>, row-major like <code>logits</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  Row <code>b</code> of <code>logits</code> holds the unnormalized log-probabilities
+  \(z_{b,0}, \dots, z_{b,A-1}\) of a categorical policy over <code>A</code> actions (indices start
+  at 0). <code>actions[b]</code> \(= a_b\) is the action that was taken,
+  <code>old_log_probs[b]</code> its log-probability under the policy that collected the data, and
+  <code>advantages[b]</code> \(= \hat{A}_b\) its advantage, used as given (any normalization has
+  already been applied). For every row:
+</p>
+
+\[
+\log p_{b,j} = z_{b,j} - \log \sum_{k=0}^{A-1} e^{z_{b,k}}, \qquad
+H_b = -\sum_{j=0}^{A-1} p_{b,j} \log p_{b,j}, \qquad
+r_b = \exp\left(\log p_{b,a_b} - \text{old_log_probs}_b\right)
+\]
+
+\[
+S_b = \min\left(r_b \hat{A}_b,\ \operatorname{clip}(r_b, 1 - \epsilon, 1 + \epsilon)\, \hat{A}_b\right)
+\]
+
+<p>
+  with \(\epsilon\) = <code>clip_eps</code>, and the loss (to be minimized) averages over the
+  <code>B</code> rows, with \(c\) = <code>ent_coef</code>:
+</p>
+
+\[
+\text{loss} = -\frac{1}{B} \sum_{b} S_b \; - \; c \, \frac{1}{B} \sum_{b} H_b
+\]
+
+<p>
+  <strong>The gradient.</strong> \(S_b\) depends on the logits only through \(r_b\). Its
+  derivative \(\partial S_b / \partial r_b\) is \(\hat{A}_b\) wherever the unclipped term is the
+  minimum. That holds inside \([1 - \epsilon, 1 + \epsilon]\), where both terms are equal, and on
+  the pessimistic side outside it. It is 0 where the clipped term is the smaller one, which
+  happens exactly when \(\hat{A}_b \gt 0\) and \(r_b \gt 1 + \epsilon\), or \(\hat{A}_b \lt 0\)
+  and \(r_b \lt 1 - \epsilon\). Write \(G_b = r_b \hat{A}_b\) for unclipped rows and \(G_b = 0\)
+  for clipped ones. With
+  \(\partial \log p_{b,a_b} / \partial z_{b,j} = [j = a_b] - p_{b,j}\) (so
+  \(\partial r_b / \partial z_{b,j} = r_b ([j = a_b] - p_{b,j})\)) and
+  \(\partial H_b / \partial z_{b,j} = -p_{b,j} (\log p_{b,j} + H_b)\):
+</p>
+
+\[
+\text{grad_logits}_{b,j} = \frac{1}{B} \Big( -G_b \big([j = a_b] - p_{b,j}\big) + c \; p_{b,j} \big(\log p_{b,j} + H_b\big) \Big)
+\]
+
+<p>
+  Logarithms are natural, and the entropy uses \(0 \log 0 = 0\). Rows are independent, and each
+  row of the gradient sums to zero. With a single action (<code>A</code> = 1) every
+  \(p_{b,j}\) is 1, every \(H_b\) is 0 and the gradient is exactly 0. PPO's value-function loss
+  comes from a separate head and is not part of this problem.
+</p>
+<p>
+  <strong>Checking.</strong> The loss must satisfy
+  \(|\text{got} - \text{expected}| \le 10^{-5} + 10^{-5} |\text{expected}|\). Element \((b, j)\)
+  of <code>grad_logits</code> must satisfy
+  \(|\text{got} - \text{expected}| \le 10^{-4} |\text{expected}| + 10^{-5} (|\hat{A}_b| r_b + c) / B\):
+  the absolute part is relative to the size of its own row's gradient, because the \(1/B\) of the
+  mean makes the elements of large batches tiny.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 3, <code>A</code> = 3, <code>clip_eps</code> = 0.2,
+  <code>ent_coef</code> = 0.1 and
+</p>
+
+\[
+\text{logits} = \begin{bmatrix} 1 & 2 & 0.5 \\ 0 & -1 & 1 \\ 0.5 & 0.5 & -0.5 \end{bmatrix}
+\]
+
+<pre>
+actions       = [1, 0, 2]
+old_log_probs = [-0.5, -1.0, -2.5]
+advantages    = [1.0, -1.0, -0.5]
+</pre>
+
+<p>the ratios are \(r \approx [1.03627, 0.66524, 1.89270]\) and the entropies \(H \approx [0.90596, 0.83240, 1.01736]\), so</p>
+
+<pre>
+loss = [0.1448353]
+</pre>
+
+\[
+\text{grad_logits} \approx \begin{bmatrix}
+0.0755665 & -0.1190625 & 0.0434960 \\
+-0.0046923 & -0.0047272 & 0.0094196 \\
+-0.1310335 & -0.1310335 & 0.2620670
+\end{bmatrix}
+\]
+
+<p>
+  Row 0 lies inside the clip range. Row 1 has \(\hat{A} \lt 0\) and \(r \lt 0.8\): the clipped term
+  \(-0.8\) is the minimum, so only the entropy bonus contributes to its gradient. Row 2 has
+  \(\hat{A} \lt 0\) and \(r \gt 1.2\): it is outside the clip range too, but there the unclipped
+  term \(-0.94635\) is the minimum, so its gradient flows and pushes \(r\) back down.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 65,536, 1 &le; <code>A</code> &le; 4,096 and <code>B</code> &times; <code>A</code> &le; 67,108,864</li>
+  <li><code>logits</code>, <code>old_log_probs</code> and <code>advantages</code> are float32, with every logit in [&minus;100, 100] and |<code>advantages[b]</code>| &le; 10; <code>actions</code> is int32 in [0, <code>A</code>)</li>
+  <li>0 &le; <code>clip_eps</code> &le; 1 and 0 &le; <code>ent_coef</code> &le; 1</li>
+  <li>Every ratio \(r_b\) lies in [0.1, 10] and at least 0.002 away from both 1 &minus; <code>clip_eps</code> and 1 + <code>clip_eps</code>, where the gradient jumps</li>
+  <li>Performance is measured with <code>B</code> = 65,536, <code>A</code> = 1,024, <code>clip_eps</code> = 0.2, <code>ent_coef</code> = 0.01</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1602.01783">Asynchronous Methods for Deep Reinforcement Learning, Mnih et al. (2016)</a>, which popularized the entropy bonus</li>
+  <li><a href="https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/">The 37 Implementation Details of Proximal Policy Optimization, Huang et al. (2022)</a></li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/ppo.py">CleanRL's <code>ppo.py</code></a>: the same loss, differentiated by autograd</li>
+</ul>

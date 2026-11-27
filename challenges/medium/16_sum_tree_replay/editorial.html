@@ -1,0 +1,219 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does one update change?</summary>
+  <p>
+    Changing slot \(j\) from \(p_\text{old}\) to \(p_\text{new}\) changes exactly the
+    \(\log_2 C\) ancestors of leaf \(C + j\), each by the same \(\Delta = p_\text{new} -
+    p_\text{old}\). Integer addition is exact and commutative, so the deltas of different updates can
+    be added in any order, even concurrently with atomics. The slots are distinct, so every
+    \(p_\text{old}\) can be read before any leaf is overwritten.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: where do the paths collide?</summary>
+  <p>
+    Every update's path ends at the root, so 65,536 updates means 65,536 atomic adds to one
+    address, and they serialize. Level \(d\) has \(2^d\) nodes: below the level where
+    \(2^d \approx U\) the paths are mostly disjoint, above it almost every node is touched many
+    times. How many nodes are there above that level, and what would it cost to just recompute
+    them?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the descent is a chain of dependent loads</summary>
+  <p>
+    Each level of the descent needs the result of the previous one: 20 loads in a row for
+    \(C = 2^{20}\), one thread per target. The top levels are shared by every thread and stay in
+    cache. In heap order the four grandchildren of node \(n\) are <code>tree[4n .. 4n + 3]</code>,
+    contiguous, and the left child is the sum of the first two. Alternatively: the descent is a
+    binary search in the prefix sums of the leaves.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference rebuilds all \(C - 1\) internal nodes level by level, two launches per level, then
+  descends all targets together, about eight small int64 operations per level. For
+  \(C = 2^{20}\) that is roughly 200 kernel launches that each do almost nothing, plus a host
+  synchronization for its input check. It is bound by launch overhead, not by work.
+</p>
+<p>
+  The work itself is small. Streaming everything once (reading and writing the whole 8 MB tree,
+  plus 0.5 MB of updates, 1 MB of targets and 1 MB of indices) is 18.5 MB:
+  <strong>18.5 &micro;s</strong> at the RTX 4090's ~1,000 GB/s, and less in practice, because the
+  tree was just written and sits in the 72 MB L2. Two other limits matter more. The update must be
+  complete before any sample can descend, a dependency across the whole grid, so it takes at least
+  two kernels. And each descent is a chain of 20 dependent loads, so it is bound by latency, not
+  bandwidth. The best kernels below take about 12 &micro;s (update) + 7 &micro;s (sampling) of GPU
+  time; the rest of the measured time is launch and synchronization overhead.
+</p>
+
+<h2>Approach</h2>
+<h3>1. One prefix sum for everything (PyTorch, JAX)</h3>
+<p>
+  Write the new leaves with one scatter, then take one inclusive prefix sum \(S\) of the leaves
+  (int32: exact). It serves both phases. Sampling becomes <code>searchsorted(S, targets,
+  right=True)</code>, the smallest slot with \(S_j \gt t\), in one kernel. And every internal node
+  covers a contiguous range of leaves (node \(i\) at depth \(d\) covers the \(C / 2^d\) leaves from
+  \(i \cdot C/2^d - C\)), so all \(C - 1\) internal nodes are differences of two exclusive prefix
+  sums: two gathers instead of one launch per level (PyTorch has no count-leading-zeros, so the
+  depth comes from the exponent bits of <code>float(i)</code>, exact below 2<sup>24</sup>). About
+  twenty launches instead of two hundred, so about 7&times; faster than the reference, and like
+  the reference still bound by launch overhead. The JAX solution is the same computation written
+  functionally, with <code>lax.clz</code> giving each node's depth; XLA compiles it into about a
+  dozen fused kernels. Its <code>searchsorted</code> runs the binary search as a while loop by
+  default; <code>method="scan_unrolled"</code> emits the 20 steps as straight-line code, which
+  made the solution 1.5 to 2 times faster.
+</p>
+<p>
+  The tempting PyTorch alternative, one <code>index_add_</code> of every (ancestor, delta) pair,
+  makes the whole solution about three times slower (390 &micro;s): it is the contention problem
+  of the next step.
+</p>
+
+<h3>2. The textbook GPU sum-tree, its hot spot, and a hybrid update (CUDA)</h3>
+<p>
+  One thread per update writes its leaf and walks up the path with <code>atomicAdd(tree + node,
+  delta)</code>; then one thread per target descends. Written that way in CUDA, the update kernel
+  takes 140 &micro;s, slower than the whole PyTorch solution. Scattered atomics are cheap (about
+  58 billion per second on this GPU), but atomics to one address serialize at about 2 per
+  nanosecond, and the top six levels (nodes 1&ndash;63) live in two cache lines that receive
+  6 &times; 65,536 atomics.
+  Pre-aggregating within a warp (<code>__match_any_sync</code> + <code>__reduce_add_sync</code>)
+  brings it to 52 &micro;s, and within a block in shared memory to 21 &micro;s. A dense O(C)
+  rebuild of the whole tree in two kernels, with no atomics at all, takes 15 &micro;s (the table
+  below has all of these for several <code>U</code>).
+</p>
+<p>
+  The best is a hybrid, and it is the update of the CUDA solution. Let
+  \(D = \lceil \log_2 U \rceil\). Below level \(D\) (nodes \(\ge 2^D\)) the paths are nearly
+  disjoint, so the update kernel, one thread per update, writes the leaf and propagates the delta
+  with atomics through those \(\log_2 C - D\) levels only: 4 levels, 262,144 nearly uncontended
+  atomics (the return value of <code>atomicAdd</code> is unused, so it compiles to a
+  fire-and-forget <code>RED</code>). Then the \(2^D - 1\) nodes above (65,535 nodes, 256 KB) are
+  recomputed from level \(D\), with no atomics, by a rebuild kernel. Each block of 1,024 threads
+  owns 2,048 consecutive nodes of level \(D\); in heap order a node's children are adjacent, so
+  each thread reads a pair of siblings with one 8-byte <code>int2</code> load and adds them. The
+  block then keeps halving in shared memory, writing every level it produces, eleven levels in
+  all, and one last launch of a single block does the remaining top levels. When
+  \(U \gt C / 2\), \(D\) is \(\log_2 C\) and this becomes the full dense rebuild; for a typical PER
+  batch of a few hundred updates it is almost all atomics.
+</p>
+<p>
+  On the performance test, that makes four launches (update, two rebuild passes, sampling), and at
+  this size launch overhead is a large part of the budget. The CUDA solution issues them back to
+  back from C, with no Python between them; replaying a captured CUDA graph is the other usual
+  remedy (none of the solutions does it).
+</p>
+
+<h3>3. Two levels per load (CUDA)</h3>
+<p>
+  The textbook descent is one thread per target and one dependent load per level. The CUDA
+  solution's descent kernel, still one thread per target, halves that chain. Node \(n\)'s four
+  grandchildren <code>tree[4n .. 4n + 3]</code> form one aligned 16-byte <code>int4</code>, and its
+  left child is the sum of the first two, so one load decides two levels: half as many dependent
+  loads (when \(\log_2 C\) is odd, one ordinary binary step comes first). Compared with a descent
+  that takes one level per load, on the stratified targets of the performance test the descent
+  drops from 8.6 to 7.1 &micro;s; on uniformly random targets, where neighboring threads take
+  unrelated paths, from 34 to 21 &micro;s.
+</p>
+<p>
+  Prefix sums plus binary search (step 1) do as many dependent loads as the one-level descent, but
+  on top of an extra pass over the leaves for the scan (19 &micro;s for both). The heap layout
+  also helps the cache: its top five levels fit in one 128-byte line, while the first probes of a binary search
+  over a sorted array land in different lines. A sum-tree is an implicit search tree in
+  breadth-first ("Eytzinger") order.
+</p>
+
+<h3>Update strategies, kernel time</h3>
+<p>
+  The update strategies of step 2 alone, timed with CUDA events for <code>C</code> =
+  2<sup>20</sup> and <code>U</code> random distinct slots (in &micro;s, tree already in L2):
+</p>
+<table>
+  <thead><tr><th>Update strategy</th><th>U = 64</th><th>4,096</th><th>16,384</th><th>65,536</th><th>262,144</th></tr></thead>
+  <tbody>
+    <tr><td>Atomics on every ancestor</td><td>6.0</td><td>11.5</td><td>36</td><td>140</td><td>543</td></tr>
+    <tr><td>Warp-aggregated (<code>__match_any_sync</code>)</td><td>27</td><td>29</td><td>29</td><td>52</td><td>186</td></tr>
+    <tr><td>Block-aggregated (top 10 levels in shared memory)</td><td>6.1</td><td>6.9</td><td>7.2</td><td>21</td><td>73</td></tr>
+    <tr><td>Dense rebuild of the whole tree</td><td>13.3</td><td>13.7</td><td>13.5</td><td>15.1</td><td>20.4</td></tr>
+    <tr><td>Hybrid: atomics below level \(\lceil \log_2 U \rceil\), dense above</td><td>7.3</td><td>8.2</td><td>9.5</td><td>14.2</td><td>25.6</td></tr>
+  </tbody>
+</table>
+<p>
+  For a typical PER batch of a few hundred updates, touching only the updated paths wins by a wide
+  margin; somewhere between <code>U</code> = C / 64 and C / 16 the dense rebuild, whose cost barely
+  depends on <code>U</code>, takes over. The hybrid adapts its dense level to <code>U</code> and
+  stays within about a third of the better strategy everywhere (on the performance test, whose 8,192
+  consecutive new slots share more ancestors, it takes 11&ndash;14 &micro;s). Warp aggregation with
+  <code>__match_any_sync</code> beats plain atomics once the root contention dominates, but its
+  fixed cost (27 &micro;s even for 64 updates) means it never beats block aggregation or the dense
+  rebuild on this GPU.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, as measured by <code>scripts/validate.py</code> on an
+  RTX 4090 (wall-clock time per call, including launches and the final synchronization; typical
+  values from several validation runs):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (level-by-level rebuild + level-by-level descent)</td><td>0.80 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: one prefix sum, gathers and an unrolled <code>searchsorted</code></td><td>0.17 ms</td><td>5&times;</td></tr>
+    <tr><td>PyTorch: one prefix sum, gathers and <code>searchsorted</code></td><td>0.12 ms</td><td>7&times;</td></tr>
+    <tr><td>CUDA: hybrid update + two levels per load</td><td>0.023 ms</td><td>35&times;</td></tr>
+    <tr><td>Streaming floor (18.5 MB at ~1,000 GB/s)</td><td>0.019 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The GPU was shared with other processes, whose time slices inflate any single run: individual
+  runs measured 1.8 ms for the reference, 0.33 ms for PyTorch and 0.91 ms for CUDA, against the
+  values above in the others. The CUDA
+  solution's 23 &micro;s is close to the 19 &micro;s of its kernels (about 12 + 7 &micro;s
+  including the gaps between them): what is left is the cost of launching and synchronizing.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Strictly less.</strong> Go left only if \(r \lt\) <code>tree[2i]</code>. With
+    \(\le\), a target exactly on a prefix sum goes to the wrong slot, possibly one with priority 0.
+    The same bug in prefix-sum form is <code>searchsorted</code> with the left side. The functional
+    tests put targets exactly on (and just below) prefix sums.
+  </li>
+  <li>
+    <strong>The delta is new minus old.</strong> Adding the new priority to the ancestors, or
+    reading the old leaf after another write to it, corrupts every node above. This relies on the
+    slots being distinct; with duplicates you would first have to decide which write wins.
+  </li>
+  <li>
+    <strong>Siblings share ancestors.</strong> A plain read-modify-write <code>tree[node] +=
+    delta</code> from many threads loses updates. Use atomics or recompute the node from its
+    children.
+  </li>
+  <li>
+    <strong>Off by one at the top.</strong> The climb stops at the root, node 1: a loop that runs
+    once more adds into <code>tree[0]</code>, which must stay 0. With <code>C</code> = 1 the root is
+    the leaf and there is nothing to climb or descend.
+  </li>
+  <li>
+    <strong>Sample after the update.</strong> The descent reads nodes that other threads' updates
+    change, so it needs a grid-wide barrier: a second kernel in the same stream. Sampling the stale
+    tree is wrong as soon as an update moves the total.
+  </li>
+  <li>
+    <strong>Floats are not exact.</strong> float32 holds integers exactly only up to 2<sup>24</sup>,
+    and the totals here reach 10<sup>9</sup>, so float prefix sums or float targets pick
+    neighboring slots. Real PER, with float priorities, has the same problem in milder form: a
+    target computed as \(u \cdot \text{total}\) can round past the last positive leaf, which is why
+    float implementations clamp the descent and guard against landing on an empty slot.
+  </li>
+  <li>
+    <strong>Performance:</strong> atomics on a shared address serialize, so the top of the tree is a
+    hot spot; warp aggregation with <code>__match_any_sync</code> is slow on this GPU (27 &micro;s
+    even for 64 updates); and the dense and atomic strategies trade places with <code>U</code>, so
+    choose by size.
+  </li>
+</ul>

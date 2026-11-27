@@ -1,0 +1,204 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: count the bytes</summary>
+  <p>
+    The answer is two floats per row; the input is two bytes per logit. Count how many times
+    <code>log_softmax(logits.float() / T)</code>, followed by <code>exp</code>, a product and a
+    sum, writes and reads a full <code>[N, V]</code> float32 tensor. What would a single read of
+    the logits cost at your GPU's memory bandwidth?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: three numbers per row are enough</summary>
+  <p>
+    With \(m = \max_v x_v\), \(Z = \sum_v e^{x_v - m}\) and \(S = \sum_v e^{x_v - m}(x_v - m)\):
+    the log-probability is \(x_{\text{tok}} - m - \log Z\) and the entropy is
+    \(H = \log Z - S / Z\). Since \(x_v - m \le 0\), \(\log Z \ge 0\) and \(-S/Z \ge 0\): the two
+    terms never cancel, even for nearly deterministic rows.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: you do not need the maximum first</summary>
+  <p>
+    Keep running values \((m, z, s)\). When a new logit raises the maximum from \(m\) to \(m'\),
+    move both sums to the new reference point: \(z \leftarrow e^{m - m'} z\) and
+    \(s \leftarrow e^{m - m'} \left(s + (m - m')\, z\right)\), because
+    \(x - m' = (x - m) + (m - m')\). Two partial states merge by the same rule, so threads can each
+    stream a slice of the row and combine their states at the end.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition, written for clarity: it converts the logits to float64 and
+  materializes the scaled logits, the log-softmax, the probabilities and their products. Most of
+  its time goes into double-precision arithmetic, chiefly the two exponentials per logit (inside
+  <code>log_softmax</code> and in <code>exp</code>): the RTX 4090 runs float64 at 1/64 of its
+  float32 rate. The same code in float32 runs about 5&times; faster. Its chunks of 128 rows also
+  keep the temporaries small enough to stay in L2.
+</p>
+<p>
+  The fair baseline is what most trainers write, in float32:
+  <code>F.log_softmax(logits.float() / T, -1)</code>, then <code>exp</code>, a product and a sum.
+  That creates five <code>[N, V]</code> float32 temporaries (the float copy, the scaled copy, the
+  log-softmax, the probabilities, the products), each written once and read once or twice: about
+  50 bytes of memory traffic per logit, 6.7 GB for the performance test, and 6.8 ms measured. It
+  also allocates 2.5 GB of temporaries for 256 MB of input. At a real vocabulary (Qwen2's 151,936)
+  and 8,192 tokens, a single float32 copy of the logits is 5 GB, which is why RL trainers chunk or
+  fuse exactly this computation.
+</p>
+<p>
+  The floor: every logit has to be read once, \(N \times V \times 2\) bytes = 268 MB for the
+  performance test, which is <strong>0.27 ms</strong> at the RTX 4090's ~1,000 GB/s. Everything
+  else is negligible: tokens and outputs are 48 KB, and gathering the sampled tokens' logits touches
+  one 32-byte sector per row. The arithmetic, about ten float32 operations and one or two
+  exponentials per logit, is about 1.5 GFLOP, or 0.03 ms. The problem is memory-bound: the goal is
+  one pass over the logits.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Rewrite the math around three running sums</h3>
+<p>
+  Everything follows from the per-row triple \((m, Z, S)\) of Hint 2, computed relative to the
+  row maximum. The shift makes \(e^{x - m} \le 1\), so nothing overflows and nothing underflows
+  that matters, and it keeps the entropy free of cancellation. The textbook alternative
+  \(H = \operatorname{logsumexp}(x) - \sum_v \pi(v)\, x_v\) subtracts two numbers of the size of
+  the logits, so its float32 error grows like \(|x| \times 10^{-7}\). That is harmless at
+  typical magnitudes (it passes the tests here), but the shifted form costs nothing extra.
+</p>
+
+<h3>2. Let the compiler fuse it (PyTorch)</h3>
+<p>
+  <code>solution.pytorch.py</code> writes the max, the shifted exponentials and the two sums as
+  plain tensor code under <code>torch.compile</code>. TorchInductor turns it into one kernel per
+  row with two loops: the maximum, then the sums. The second loop re-reads the row (64 KB of bf16)
+  mostly from L2, so the logits come from DRAM about once and no <code>[N, V]</code> tensor is
+  ever written. At 0.37 ms it is about 18&times; faster than the float32 trainer code. It is
+  fragile, though, and checking the generated code (<code>TORCH_LOGS=output_code</code>) is part of
+  the job. In a shape-generic build, gathering the token's logit from the shifted tensor instead
+  of from the bf16 input made Inductor store the whole shifted tensor (1.8 ms). With
+  <code>dynamic=True</code>, the kernel was tuned once on the first shape it met, the 3 &times; 4
+  example, and then ran the performance test in 2.9 ms with 10&times; larger rounding errors. The
+  solution therefore compiles one kernel per shape. Without <code>torch.compile</code>, processing 128 rows at a time, so that the float32
+  temporaries stay in the 72 MB L2, already brings the trainer code from 6.8 ms to about 3.6 ms.
+</p>
+
+<h3>3. One reduction with a custom monoid (JAX)</h3>
+<p>
+  The merge rule of Hint 3 is associative, with \((-\infty, 0, 0)\) as its identity (the code
+  writes \(-10^{30}\) for \(-\infty\), for the reason given in step 4). That makes
+  \((m, z, s)\) a monoid, so <code>solution.jax.py</code> expresses the whole row as a single
+  variadic <code>jax.lax.reduce</code>. Each logit enters as the state \((x, 1, 0)\), and XLA is
+  free to combine states in any tree order. XLA emits one reduction kernel that reads the logits
+  once (about 0.5 ms). Written as a max followed by two sums, XLA needs a second pass over the
+  logits for the sums (0.79 ms).
+</p>
+
+<h3>4. A hand-written online softmax with vector loads (CUDA)</h3>
+<p>
+  <code>solution.cu</code> gives each row to a block of 256 threads, which stride through it once.
+  Every thread keeps its own running \((m, z, s)\) in registers, updated with the rebasing of
+  Hint 3, so the loop body needs no communication between threads. The 256 states are merged once
+  after the loop, with warp shuffles and then through shared memory, and a single thread loads the
+  token's logit and writes both outputs. The empty state's maximum is a large finite negative
+  number (\(-10^{30}\)) rather than \(-\infty\): merging two empty states, as the unused lanes of
+  the final warp reduction do, would compute \((-\infty) - (-\infty)\), and rebasing an empty
+  state from \(-\infty\) would compute \((-\infty) \cdot 0\).
+</p>
+<p>
+  When <code>V</code> is a multiple of 8, every thread loads 16 bytes (8 bf16) per iteration with a
+  streaming (evict-first) <code>__ldcs</code> load, so a warp reads 512 contiguous bytes. It then
+  rebases its state once per 8 values, and only when their maximum exceeds the running one, which
+  becomes rare after the first few groups. That brings the cost down to about one exponential per
+  logit, instead of two for an update that rescales the state on every element. Rows that are not
+  16-byte aligned (for example <code>V</code> = 50,257) take a scalar path. At 0.27 ms it runs at
+  the bandwidth floor.
+</p>
+<p>
+  A note on reaching the floor: the runner clones the inputs just before each call, so L2
+  (72 MB) still holds the end of the logits, as it would right after the LM-head matmul in a
+  trainer. With evict-first loads, those lines survive until the kernel reaches them, and a
+  slice of the read is served from L2 instead of DRAM. With normal loads they are evicted first,
+  and the dirty lines of whatever was written last must also be written back to DRAM in the
+  middle of the kernel.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 (typical values over
+  several runs; the GPU is shared, so single runs vary by 10% or more):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, materialized log-softmax, probabilities and products)</td><td>13.7 ms</td><td>1&times;</td></tr>
+    <tr><td>Trainer-style float32 PyTorch (five <code>[N, V]</code> temporaries)</td><td>6.8 ms</td><td>2&times;</td></tr>
+    <tr><td>JAX: one variadic <code>lax.reduce</code> over \((m, z, s)\)</td><td>0.47&ndash;0.58 ms</td><td>~25&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused kernel per shape</td><td>0.37 ms</td><td>37&times;</td></tr>
+    <tr><td>CUDA: 16-byte loads, one exponential per logit</td><td>0.27 ms</td><td>51&times;</td></tr>
+    <tr><td>Bandwidth floor (268 MB at ~1,000 GB/s)</td><td>0.27 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>No max subtraction.</strong> \(e^x\) overflows to infinity for \(x \gt 88.7\) and
+    underflows to 0 below \(-103\) in float32. The tests with logits around +100 and around
+    &minus;175 turn either mistake into <code>inf</code> or <code>NaN</code>.
+  </li>
+  <li>
+    <strong><code>log(softmax(x))</code> and \(-\sum p \log p\) with \(p\) =
+    <code>softmax(x)</code>.</strong> When a logit is more than ~104 below the row maximum, its
+    probability underflows to 0, its log-probability becomes \(-\infty\), and \(0 \cdot \log 0\)
+    evaluates to <code>NaN</code>. Work with \(x - m - \log Z\) (or <code>log_softmax</code>),
+    which stays finite. The peaked-rows test is built for exactly this.
+  </li>
+  <li>
+    <strong>bf16 arithmetic.</strong> <code>F.log_softmax</code> on a bf16 tensor returns bf16:
+    three significant digits, an error of about 0.03 on a log-probability of &minus;10. Convert to
+    float32 first.
+  </li>
+  <li>
+    <strong>The temperature.</strong> Divide by it (do not multiply), and apply it to both outputs
+    and to the token's own logit: the entropy of the untempered distribution is a different number.
+  </li>
+  <li>
+    <strong>Online rescaling.</strong> When the maximum grows, both running sums must be rescaled,
+    and \(s\) also needs the \((m - m')\, z\) shift. Forgetting either only shows when the maximum
+    moves late in the row; the increasing-ramp test makes it move in every block.
+  </li>
+  <li>
+    <strong>Tails and empty states.</strong> Do not drop the last partial block of a row:
+    <code>solution.cu</code> uses its 8-wide loads only when every row is 16-byte aligned and
+    takes a scalar path otherwise. A kernel that pads its last block must pad with \(-\infty\), not
+    0 (a padded 0 beats every logit of an all-negative row), and then mask the \(e^{x-m}(x - m)\)
+    product of the padding, which would be \(0 \cdot (-\infty)\). Start the running maximum at a
+    finite sentinel: \((-\infty) - (-\infty)\) and \((-\infty) \cdot 0\) are both <code>NaN</code>.
+  </li>
+  <li>
+    <strong>Summation order.</strong> A single float32 accumulator per row (one thread walking the
+    whole row) silently drops every term smaller than half an ulp of the running sum. On a
+    262,144-entry row that measured up to 6 &times; 10<sup>-4</sup> of error, which is why the
+    absolute tolerance is 10<sup>-3</sup>. Splitting the row across lanes or threads, each with
+    its own partial state, as every solution here does, keeps each partial sum small: their errors
+    measured a few 10<sup>-6</sup>, and the same split is what makes the kernel fast.
+  </li>
+  <li>
+    <strong>Label alignment.</strong> Row <code>i</code> scores <code>tokens[i]</code>. Trainers
+    shift logits and labels by one position before this step; shifting again here scores every
+    token with the wrong distribution.
+  </li>
+  <li>
+    <strong>Index arithmetic.</strong> <code>row * V</code> fits in 32 bits here
+    (\(N V \le 2^{28}\)), but 16,384 tokens of a 151,936-entry vocabulary is 2.5 &times; 10<sup>9</sup>
+    elements. In a hand-written kernel, use 64-bit row offsets, as <code>solution.cu</code> does.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> Every materialized <code>[N, V]</code> float32 tensor costs
+    a full pass over 512 MB. With <code>torch.compile</code>, one innocent-looking line (where the
+    gather reads from) or the shape compiled first can cost 5&ndash;8&times;: read the generated
+    code. In hand-written kernels, use streaming (evict-first) loads for data read exactly once,
+    such as <code>__ldcs</code> in CUDA.
+  </li>
+</ul>

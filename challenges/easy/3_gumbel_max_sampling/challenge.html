@@ -1,0 +1,112 @@
+<p>
+  Sample one action per row from a batch of categorical policies with the Gumbel-max trick, and
+  return the log-probability of each sampled action. This is the inner step of every on-policy
+  rollout over a discrete action space: at each environment step, PPO (like A2C, REINFORCE and
+  IMPALA's actors) runs the policy network on thousands of states, samples
+  \(a \sim \pi(\cdot \mid s) = \text{softmax}(\text{logits})\), and stores \(\log \pi(a \mid s)\):
+  it becomes the denominator of the probability ratio \(\pi_\text{new} / \pi_\text{old}\) that the
+  update clips.
+  The Gumbel-max trick turns sampling into an add and an argmax, with no normalization, cumulative
+  sum or search. The randomness is an input: <code>gumbel</code> holds pre-drawn standard Gumbel noise.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(logits, gumbel, actions, log_probs, B, A)</code> with the signature unchanged</li>
+  <li>Write the sampled action of each row into <code>actions</code> (int32, shape <code>[B]</code>) and its log-probability into <code>log_probs</code> (float32, shape <code>[B]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>logits</code> and <code>gumbel</code> are row-major <code>[B, A]</code>: element
+  <code>[b, a]</code> belongs to row (state) <code>b</code> and action <code>a</code>. Writing
+  \(x = \text{logits}_b\) and \(g = \text{gumbel}_b\), each row gets
+</p>
+
+\[
+\text{actions}_b = \arg\max_{a} \, (x_a + g_a)
+\qquad \text{(ties go to the lowest index)}
+\]
+
+\[
+\text{log_probs}_b =\log \text{softmax}(x)_{\text{actions}_b}
+= x_{\text{actions}_b} - \log \sum_{a'=0}^{A-1} e^{x_{a'}}
+\]
+
+<p>
+  The log-probability is that of the <em>policy</em>, the softmax of the logits alone, not of the
+  perturbed scores \(x + g\). Logarithms are natural.
+</p>
+
+<h3>Why this samples from the softmax</h3>
+<p>
+  A standard Gumbel variable has CDF \(F(g) = \exp(-e^{-g})\) and is drawn as \(-\log(-\log U)\)
+  with \(U\) uniform in \((0, 1)\). Let the \(G_a\) be independent standard Gumbel variables and
+  \(Z = \sum_a e^{x_a}\). Action \(k\) wins when \(x_k + G_k = z\) and \(G_a \lt z - x_a\) for every
+  other \(a\). Multiplying the density of \(x_k + G_k\) at \(z\) by those probabilities and
+  integrating over \(z\) (substitute \(u = e^{-z}\)):
+</p>
+
+\[
+P(k \text{ wins})
+= \int_{-\infty}^{\infty} e^{x_k - z} e^{-e^{x_k - z}} \prod_{a \ne k} e^{-e^{x_a - z}} \, dz
+= e^{x_k} \int_{-\infty}^{\infty} e^{-z} e^{-Z e^{-z}} \, dz
+= \frac{e^{x_k}}{Z}
+\]
+
+<h3>How answers are checked</h3>
+<p>
+  Floating-point rounding can reorder two nearly equal scores, so <code>actions</code> is judged in
+  float64, from the inputs: an action is accepted if its score \(x_a + g_a\) is within
+  \(10^{-6} \, (1 + \max_a |x_a| + \max_a |g_a| + \ln A)\) of the row's maximum. Exact ties between entries
+  with the same logit <em>and</em> the same noise must go to the lowest index. <code>log_probs</code>
+  is compared with the log-softmax at the action you returned, within
+  \(10^{-4} + 10^{-5}\,|\text{expected}|\).
+</p>
+
+<h2>Example</h2>
+<p>With <code>B</code> = 3 and <code>A</code> = 4:</p>
+
+\[
+\text{logits} = \begin{bmatrix} 1 & 2 & 0.5 & -1 \\ 0 & 0 & 0 & 0 \\ 100 & 100 & 99 & -100 \end{bmatrix}, \quad
+\text{gumbel} = \begin{bmatrix} 0.3 & -0.4 & 1.2 & 0.1 \\ -0.5 & 0.8 & 0.8 & 0.2 \\ 0 & -0.2 & 1.5 & 0 \end{bmatrix}
+\]
+
+<p>The perturbed scores are</p>
+
+\[
+\text{logits} + \text{gumbel} = \begin{bmatrix} 1.3 & 1.6 & \mathbf{1.7} & -0.9 \\ -0.5 & \mathbf{0.8} & 0.8 & 0.2 \\ 100 & 99.8 & \mathbf{100.5} & -100 \end{bmatrix}
+\]
+
+<pre>
+actions   = [2, 1, 2]
+log_probs = [-1.995182, -1.386294, -1.861995]
+</pre>
+
+<p>
+  In row 0 the noise overturns the greedy choice: action 1 has the largest logit, but action 2 the
+  largest score, and its log-probability is \(0.5 - \log(e^{1} + e^{2} + e^{0.5} + e^{-1}) = -1.995182\).
+  In row 1 actions 1 and 2 tie at 0.8, so the lower index wins; the policy is uniform and
+  \(\log \tfrac{1}{4} = -1.386294\). In row 2, \(e^{100}\) overflows float32 (its maximum is about
+  \(e^{88.7}\)), but after subtracting the row maximum 100 the result is
+  \((99 - 100) - \log(1 + 1 + e^{-1} + e^{-200}) = -1.861995\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 1,048,576, 1 &le; <code>A</code> &le; 65,536 and <code>B</code> &times; <code>A</code> &le; 67,108,864 (2<sup>26</sup>)</li>
+  <li><code>logits</code> and <code>gumbel</code> are float32 with |<code>logits</code>| &le; 1,000 and |<code>gumbel</code>| &le; 20; most tests draw standard Gumbel noise, \(-\log(-\log U)\) with float32 \(U\), which lies in [&minus;2.81, 16.64], and some use zero or hand-picked noise</li>
+  <li><code>actions</code> is int32 and <code>log_probs</code> float32, both of shape <code>[B]</code></li>
+  <li>Performance is measured with <code>B</code> = 65,536, <code>A</code> = 1,024</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1411.0030">A* Sampling, Maddison, Tarlow and Minka (2014)</a>, section 2: the Gumbel-max trick and the max-stability of the Gumbel distribution</li>
+  <li><a href="https://arxiv.org/abs/1611.01144">Categorical Reparameterization with Gumbel-Softmax, Jang, Gu and Poole (2016)</a></li>
+  <li><a href="https://arxiv.org/abs/1903.06059">Stochastic Beams and Where to Find Them: The Gumbel-Top-k Trick, Kool, van Hoof and Welling (2019)</a></li>
+  <li><a href="https://arxiv.org/abs/1805.02867">Online Normalizer Calculation for Softmax, Milakov and Gimelshein (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+  <li><a href="https://jax.readthedocs.io/en/latest/_autosummary/jax.random.categorical.html"><code>jax.random.categorical</code></a>, which samples exactly this way, and <a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/ppo.py">CleanRL's <code>ppo.py</code></a>, which samples and stores log-probabilities during rollouts</li>
+</ul>

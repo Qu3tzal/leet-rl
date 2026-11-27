@@ -1,0 +1,212 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what depends on what?</summary>
+  <p>
+    Every normalized value needs \(\mu'\) and \(\sigma'^2\), and those depend on every row of the
+    batch. So the work is a reduction over all <code>B</code> rows, a tiny merge on
+    <code>D</code> numbers, and an elementwise pass over all rows again, with a grid-wide
+    dependency in between. How many bytes must those two big passes move at the very least?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: reduce down the columns, load along the rows</summary>
+  <p>
+    <code>obs</code> is row-major and the reduction runs over rows. Let neighboring threads own
+    neighboring features: then every warp load is a contiguous piece of one row, and each thread
+    accumulates its own feature. One block per strip of 32 features (one warp wide) gives only
+    512 / 32 = 16 blocks on the performance test, far too few to saturate memory, so split the rows
+    across blocks too.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: merge (count, mean, M2), never (&Sigma;x, &Sigma;x&sup2;)</summary>
+  <p>
+    Let each block produce the moments of its own rows as \((n, \text{mean}, M_2)\) and combine
+    two of them with the formula of the definition, \(M_2 = M_{2,a} + M_{2,b} + \delta^2 n_a n_b /
+    n\). The merge is associative: tiles, blocks and the running statistics themselves can be
+    combined in any grouping. Plain sums of \(x\) and \(x^2\) would be simpler, and would even
+    allow atomics, but at an offset of \(10^4\) their difference is pure rounding noise.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: the second pass does not have to start from scratch</summary>
+  <p>
+    <code>obs</code> is 128 MB and the RTX 4090's L2 cache holds 72 MB. When the reduction
+    finishes, the rows it read last are still on chip. In which order should the normalization
+    pass visit the rows?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written in float64. It converts <code>obs</code> to float64 (a
+  256 MB copy), then runs about ten full-size operations (subtract the mean, square, reduce,
+  subtract the new mean, divide, clamp, convert back), each reading and writing a 256 MB float64
+  tensor. That is about 3.8 GB of memory traffic: at ~900 GB/s, the 4.5 ms it takes.
+</p>
+<p>
+  The work itself is tiny: a few flops per element, so the problem is purely memory-bound.
+  <code>obs</code> must be read and <code>normalized</code> written, 128 MB each. But
+  <code>normalized</code> depends on statistics of the whole batch, so <code>obs</code> has to be
+  read twice, and 128 MB does not fit in the 72 MB L2. That is 3 &times; 128 MB = 384 MB, a
+  <strong>0.40 ms</strong> floor at ~1,000 GB/s (0.27 ms if a single pass were possible). Part of
+  the second read can come from L2 instead, if it starts with the rows the first pass read last
+  (hint 4), but that saves at most 72 MB. The merge between the two passes touches only
+  <code>D</code> = 512 numbers per partial result. One caveat about the measurements: the runner
+  fills <code>normalized</code> with NaN just before each call, so the cache starts full of
+  modified lines that the first pass has to write back to memory. Every implementation pays that,
+  and the best ones land at 0.48 ms.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fewer passes in eager PyTorch</h3>
+<p>
+  <code>torch.var_mean(obs, dim=0, correction=0)</code> computes both moments in one read of
+  <code>obs</code>, with a Welford-style reduction that is stable at any offset. The merge is a
+  handful of operations on <code>[D]</code> vectors; keeping <code>count</code> a tensor means
+  nothing waits for a copy to the host. Normalizing is then two more full passes, an
+  <code>addcmul</code> (\(x s - \mu' s\) with \(s = 1/\sigma'\)) and an in-place
+  <code>clamp_</code>: 640 MB in total, about 5&times; faster than the reference.
+</p>
+
+<h3>2. Fuse with <code>torch.compile</code> (<code>solution.pytorch.py</code>)</h3>
+<p>
+  Compiling the whole function lets Inductor emit a split reduction for <code>var_mean</code> (many
+  blocks per feature strip, combined with Welford's merge) and a single kernel that subtracts,
+  scales, clips and writes <code>normalized</code> directly. That is the 384 MB minimum, and it
+  runs as fast as the hand-written CUDA kernel of step 3. Compile for the exact shape
+  (<code>dynamic=False</code>): with symbolic sizes (<code>dynamic=True</code>), Inductor emits a
+  single unsplit reduction kernel (3.9 ms on its own) and a slower normalize kernel, and the whole
+  function ran 15&times; slower on the performance test. Small batches run the same function
+  eagerly: they are bound by launch overhead, and a compilation per shape would cost far more
+  than it saves.
+</p>
+
+<h3>3. One cooperative kernel (<code>solution.cu</code>)</h3>
+<p>
+  The batch is cut into tasks: a strip of 32 features times a range of rows. Splitting the rows
+  as well as the features (hint 2) gives about one task per block that the GPU can hold resident.
+  <code>cudaLaunchCooperativeKernel</code> guarantees that every block is resident at once, which
+  makes <code>grid.sync()</code> a true grid-wide barrier, so the three phases fit in one launch:
+</p>
+<ul>
+  <li>
+    <strong>Phase 1, partial moments.</strong> The 32 lanes of each warp own 32 adjacent
+    features, so every warp load is one contiguous 128-byte piece of a row, and the 8 warps of a
+    block take every 8th row of the task. Each thread runs Welford's update over its rows; the
+    loop is unrolled, so several loads are in flight while the dependent update chain proceeds.
+    The block then merges its 8 warps through shared memory with the formula of hint 3, and
+    writes one partial (mean, \(M_2\)) per feature to a global workspace; its count is known from
+    the row range.
+  </li>
+  <li>
+    <strong>Phase 2, merge.</strong> After a barrier, one thread per feature merges that
+    feature's partials into the batch moments, then merges the batch into the running statistics
+    (one more partial, with \(M_2 = \sigma^2 n\)) and writes <code>mean</code> and
+    <code>var</code> in place. Each feature belongs to exactly one thread, so that is safe. The
+    shared <code>count</code> is not: every thread reads it, and one that bumped it early would
+    hand the others the new value. A second barrier lets a single thread bump it after everyone
+    has read it.
+  </li>
+  <li>
+    <strong>Phase 3, normalize.</strong> Each block revisits its own tasks in reverse order, and
+    each warp walks its rows from the last one, so the second read of <code>obs</code> starts
+    with the rows phase 1 read last, which are still in L2 (hint 4).
+  </li>
+</ul>
+<p>
+  On the performance test this ties with the compiled PyTorch solution: both read memory at close
+  to full bandwidth, and the few launches a single kernel saves cost little next to that traffic. A
+  single launch matters for small batches instead, where launch overhead is the whole cost (the 8
+  to 64 environments of a CPU-simulated PPO run).
+</p>
+
+<h3>4. JAX (<code>solution.jax.py</code>)</h3>
+<p>
+  The definition reads naturally in <code>jax.numpy</code>: <code>jnp.var</code> is a true
+  two-pass variance, and XLA fuses the merge and the normalize-and-clip step. The two-pass variance
+  costs one extra read of <code>obs</code>.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test (<code>B</code> = 65,536, <code>D</code> = 512),
+  measured on an RTX 4090 by <code>scripts/validate.py</code> (the eager row by
+  <code>scripts/run_solution.py</code> in Submit mode, the same runner). The GPU is shared, so
+  times vary by a few percent between runs:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, ~10 full passes)</td><td>4.50 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch eager: <code>var_mean</code> + <code>addcmul</code> + <code>clamp_</code> (step 1, not in <code>solution/</code>)</td><td>0.88 ms</td><td>5.1&times;</td></tr>
+    <tr><td>JAX: <code>jnp.mean</code>, <code>jnp.var</code>, fused normalize</td><td>0.75&ndash;0.82 ms</td><td>5.5&ndash;6.0&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code></td><td>0.48 ms</td><td>9.4&times;</td></tr>
+    <tr><td>CUDA: one cooperative kernel</td><td>0.48 ms</td><td>9.4&times;</td></tr>
+    <tr><td>Bandwidth floor (384 MB at ~1,000 GB/s)</td><td>0.40 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The speedup is bounded at about 10&times; because the reference is itself a sequence of
+  bandwidth-bound passes: it is slow because it moves about ten times the necessary bytes, not
+  because it wastes compute.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Population variance.</strong> <code>torch.var</code> and <code>torch.var_mean</code>
+    default to the unbiased estimator (<code>correction=1</code>), which is off by
+    \(B / (B - 1)\) and divides by zero for a single observation. The running statistics use the
+    population variance, as in Stable-Baselines3.
+  </li>
+  <li>
+    <strong>\(E[x^2] - E[x]^2\) in float32.</strong> At \(10^4 + \mathcal{N}(0, 1)\) both terms
+    are about \(10^8\), where float32 rounds to multiples of 8, so the variance comes out as noise,
+    sometimes negative. Shifting the data by the running mean rescues it mid-training but not on the
+    first update, where that mean is still 0. If you want plain sums (for atomics, say), shift each
+    feature by a value taken from the batch itself, such as its first row.
+  </li>
+  <li>
+    <strong>Update first, then normalize.</strong> Stable-Baselines3 and Gymnasium both normalize
+    the batch with the statistics that already include it. Normalizing with the old statistics
+    goes unnoticed once <code>count</code> &gt;&gt; <code>B</code>, but not early in training.
+  </li>
+  <li>
+    <strong>\(\varepsilon\) goes inside the square root, and is not stored.</strong>
+    \(\sqrt{\sigma^2} + \varepsilon\) and \(\sqrt{\sigma^2 + \varepsilon}\) differ noticeably
+    only for features with a tiny variance; a test with features of scale \(10^{-3}\) tells them
+    apart.
+  </li>
+  <li>
+    <strong>The pseudo-count is a prior.</strong> From Stable-Baselines3's initial state (mean 0,
+    var 1, count \(10^{-4}\)), the first update adds \(\delta^2 \cdot 10^{-4} / B\) to the
+    variance: about 39 for data at \(10^4\) with <code>B</code> = 256. That is the definition, not
+    a bug. Copying the batch statistics instead of merging is the bug.
+  </li>
+  <li>
+    <strong>Races on the in-place statistics.</strong> Every block that merges reads the old
+    <code>count</code>, so update it only once they all have (after the kernel, or after a grid
+    barrier). Likewise, normalize only once the final <code>mean</code> and <code>var</code> are
+    written, and never let two blocks merge the same feature. Functional tests cannot reliably
+    catch a race: it depends on block scheduling, so reason about it instead.
+  </li>
+  <li>
+    <strong>Empty partials.</strong> Merging two empty sets computes 0 / 0. A warp or tile with
+    no rows (<code>B</code> = 1, tails) must be skipped or masked.
+  </li>
+  <li>
+    <strong>Float32 at large offsets.</strong> Even a stable algorithm loses accuracy there: the
+    float32 spacing at \(10^4\) is \(10^{-3}\), that is \(10^{-3} \sigma\) for unit-variance data.
+    Tree-shaped merges keep the error to a few such units; long sequential accumulations (one
+    thread running down a whole column) drift like \(\sqrt{n}\) units. That is why the checker
+    has a slack for such features, and one reason to keep the statistics in float64, as
+    Stable-Baselines3 does.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> One block per feature strip (too few blocks to fill the
+    GPU); consecutive threads on consecutive rows of the same feature (loads strided by
+    <code>4D</code> bytes, uncoalesced); and float atomics, which only work with plain (shifted)
+    sums and make the result depend on the order in which blocks arrive.
+  </li>
+</ul>

@@ -1,0 +1,123 @@
+<p>
+  Back up a batch of Monte Carlo tree search simulations into the tree's statistics. Every
+  AlphaZero or MuZero simulation walks from the root to a leaf (selection), evaluates the leaf with
+  the value network (or reads the game result if the leaf is terminal), and then <em>backs up</em>
+  that value: every node on the path gets one more visit and adds the value to its value sum, so that
+  the next selections, which score children by their mean value \(Q = W / N\), see the new
+  information. In a two-player zero-sum game the players alternate, so the value changes sign from
+  one level to the next. Tree-parallel MCTS runs <code>B</code> simulations at once on one tree
+  (virtual loss keeps them from all choosing the same path) and backs them all up together. (DeepMind's
+  mctx batches the other way: independent games, one simulation per tree.) Every path starts at the
+  root and most share their first moves, so the updates collide heavily.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(visit_counts, value_sums, paths, leaf_values, M, B, D)</code> with the signature unchanged</li>
+  <li>Update <code>visit_counts</code> and <code>value_sums</code> (both of shape <code>[M]</code>) in place: they hold the statistics of earlier simulations, and this batch is added to them</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  Row <code>b</code> of <code>paths</code> is the path of simulation <code>b</code>: the node indices
+  from the root (column 0, always node 0) down to its leaf at column \(L_b\), followed by
+  <code>-1</code> in the remaining \(D - 1 - L_b\) columns (none if the path fills the row). So
+  \(L_b\) is the number of non-negative entries of the row minus one. For every simulation
+  <code>b</code> and every column \(0 \le k \le L_b\), with \(n\) = <code>paths[b, k]</code> and
+  \(v_b\) = <code>leaf_values[b]</code>:
+</p>
+
+\[
+\text{value_sums}[n] \mathrel{+}= (-1)^{L_b - k} \, v_b, \qquad
+\text{visit_counts}[n] \mathrel{+}= 1
+\]
+
+<ul>
+  <li>
+    <strong>Perspective.</strong> <code>value_sums[n]</code> is from the point of view of the
+    player who made the move <em>into</em> node \(n\), that is, the player choosing at its parent,
+    who reads \(Q = W / N\) as is (as in the <em>Batched PUCT Selection</em> challenge). Likewise
+    \(v_b\) is from the point of view of the player who moved into the leaf: for a terminal leaf,
+    +1 if that move won the game. The player alternates at every level, so the leaf and every node
+    an even number of levels above it receive \(+v_b\), and the others \(-v_b\). The root is
+    "moved into" by the opponent of the player to move there.
+  </li>
+  <li>
+    <strong>Accumulation.</strong> The updates of all simulations add up: a node on \(c\) paths
+    gets \(c\) visits and the sum of their \(c\) signed values. There is no discount and no
+    intermediate reward (board games, as in AlphaZero).
+  </li>
+  <li>
+    <strong>Exactness.</strong> The tests quantize leaf values and value sums to multiples of
+    1/256 and keep every partial sum below \(2^{16}\) in magnitude (see the constraints), so every
+    partial sum \(k / 256\) has \(|k| \lt 2^{24}\) and is exactly representable in float32. Float32
+    additions in <em>any</em> order, atomics included, then give the same bits, and both outputs
+    are compared exactly. Real value-network outputs are not quantized: there, two backups that sum
+    in different orders differ in the last bits. Do not rely on the quantization (for example by
+    summing integers).
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  The tree has <code>M</code> = 7 nodes: the root 0 has children 1 and 2, node 1 has children 3
+  and 4, and node 3 has children 5 and 6. Node 2 is a terminal position won by the player who moved
+  into it; nodes 4 and 5 were just expanded. <code>B</code> = 4 simulations with
+  <code>D</code> = 4:
+</p>
+
+\[
+\text{paths} = \begin{bmatrix} 0 & 1 & 3 & 5 \\ 0 & 1 & 4 & -1 \\ 0 & 2 & -1 & -1 \\ 0 & 1 & 3 & 5 \end{bmatrix}
+\]
+
+<pre>
+leaf_values  = [0.5, -0.25, 1.0, 0.5]
+visit_counts = [7, 3, 3, 2, 0, 0, 1]
+value_sums   = [-1.5, -0.75, 3.0, 0.25, 0.0, 0.0, -0.5]
+</pre>
+
+<p>After the backup:</p>
+
+<pre>
+visit_counts = [11, 6, 4, 4, 1, 2, 1]
+value_sums   = [-3.75, 0.5, 4.0, -0.75, -0.25, 1.0, -0.5]
+</pre>
+
+<ul>
+  <li>
+    Path 0 has its leaf in column 3: it adds +0.5 to node 5, &minus;0.5 to node 3, +0.5 to node 1
+    and &minus;0.5 to the root. Path 3 is identical and adds the same again.
+  </li>
+  <li>Path 1 (leaf in column 2) adds &minus;0.25 to node 4, +0.25 to node 1 and &minus;0.25 to the root.</li>
+  <li>Path 2 (leaf in column 1) adds +1 to node 2 and &minus;1 to the root.</li>
+  <li>
+    The root gets 4 visits and &minus;0.5 &minus; 0.25 &minus; 1 &minus; 0.5 = &minus;2.25, so its
+    value sum goes from &minus;1.5 to &minus;3.75. Node 6 is on no path and keeps its statistics.
+  </li>
+</ul>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>M</code> &le; 4,194,304, 1 &le; <code>B</code> &le; 262,144, 1 &le; <code>D</code> &le; 64 and <code>B</code> &times; <code>D</code> &le; 16,777,216</li>
+  <li><code>paths</code> is int32: <code>paths[b, 0]</code> = 0, then node indices in [0, <code>M</code>) up to the leaf, then only <code>-1</code></li>
+  <li>
+    The paths come from one tree: every node but the root has a single parent, so a node always
+    appears in the same column, after the same ancestors, and never twice in a path. Paths may share
+    any prefix or be identical, and a path may end at a node that another path passes through
+  </li>
+  <li><code>leaf_values</code> is float32, multiples of 1/256 in [&minus;1, 1]; <code>value_sums</code> is float32, multiples of 1/256</li>
+  <li>For every node \(n\): \(|\text{value_sums}[n]| + \sum_{b \,:\, n \in \text{path } b} |v_b| \lt 2^{16} = 65{,}536\)</li>
+  <li><code>visit_counts</code> is int32, &ge; 0, and stays below \(2^{31}\) after the update</li>
+  <li>Performance is measured with <code>M</code> = 2,097,152, <code>B</code> = 131,072, <code>D</code> = 48: paths from a random descent through a tree with 16 children per node, in which every simulation passes through the root and about 78% through its most visited child</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://www.nature.com/articles/nature24270">Mastering the game of Go without human knowledge (AlphaGo Zero), Silver et al. (2017)</a>: the backup \(N \mathrel{+}= 1\), \(W \mathrel{+}= v\), \(Q = W / N\)</li>
+  <li><a href="https://arxiv.org/abs/1712.01815">Mastering Chess and Shogi by Self-Play with a General Reinforcement Learning Algorithm (AlphaZero), Silver et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1911.08265">Mastering Atari, Go, Chess and Shogi by Planning with a Learned Model (MuZero), Schrittwieser et al. (2019)</a>: the discounted backup for single-agent environments</li>
+  <li><a href="https://doi.org/10.1109/TCIAIG.2012.2186810">A Survey of Monte Carlo Tree Search Methods, Browne et al. (2012)</a>: the negamax backup for two-player games</li>
+  <li><a href="https://doi.org/10.1007/978-3-540-87608-3_6">Parallel Monte-Carlo Tree Search, Chaslot, Winands and van den Herik (2008)</a>: tree parallelization and virtual loss</li>
+  <li><a href="https://github.com/google-deepmind/mctx">mctx</a>: batched MCTS in JAX; see <code>backward</code> in <code>search.py</code>, which walks parent pointers and expresses the two-player sign flip as a discount of &minus;1</li>
+</ul>

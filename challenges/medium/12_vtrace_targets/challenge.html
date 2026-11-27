@@ -1,0 +1,132 @@
+<p>
+  Compute V-trace value targets and policy-gradient advantages for a batch of actor trajectories.
+  In IMPALA, many actors generate experience with a copy of the policy that is a few updates old
+  (the <em>behaviour</em> policy \(\mu\)), while a central learner trains the current
+  <em>target</em> policy \(\pi\). Every learner step therefore sees slightly off-policy data, and
+  V-trace corrects for it with truncated importance weights: it turns the rewards, the learner's
+  value predictions and the two policies' log-probabilities into regression targets
+  <code>vs</code> for the critic and advantages for the actor. It runs on every trajectory of
+  every batch, in IMPALA and in the many asynchronous actor-learner systems built on it.
+  Trajectories are stored time-major: element <code>[t, n]</code> is step <code>t</code> of
+  trajectory <code>n</code>.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(behaviour_log_probs, target_log_probs, rewards, values, bootstrap_value, dones, vs, pg_advantages, gamma, rho_bar, c_bar, lam, T, N)</code> with the signature unchanged</li>
+  <li>Write the value targets into <code>vs</code> and the policy-gradient advantages into <code>pg_advantages</code>, both of shape <code>[T, N]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>behaviour_log_probs[t, n]</code> and <code>target_log_probs[t, n]</code> are
+  \(\log\mu(a_t \mid x_t)\) and \(\log\pi(a_t \mid x_t)\), the log-probabilities of the action
+  actually taken at step <code>t</code>. <code>values[t, n]</code> is the learner's \(V(x_t)\),
+  written \(V_t\), and <code>bootstrap_value[n]</code> is the value \(V_T\) of the state reached
+  after the last step. <code>dones[t, n] = 1</code> means the episode ended with step
+  <code>t</code>: the next state is terminal, nothing is bootstrapped from it, and nothing flows
+  back from row <code>t + 1</code>, which belongs to a new episode. For every trajectory:
+</p>
+
+\[
+\text{ratio}_t = \exp\big(\text{target_log_probs}_t - \text{behaviour_log_probs}_t\big) = \frac{\pi(a_t \mid x_t)}{\mu(a_t \mid x_t)}
+\]
+
+\[
+\rho_t = \min(\bar\rho, \text{ratio}_t), \qquad
+c_t = \lambda \min(\bar c, \text{ratio}_t), \qquad
+\gamma_t = \gamma \, (1 - \text{dones}_t)
+\]
+
+\[
+\delta_t = \rho_t \big(r_t + \gamma_t V_{t+1} - V_t\big)
+\]
+
+\[
+\text{vs}_t - V_t = \delta_t + \gamma_t \, c_t \, \big(\text{vs}_{t+1} - V_{t+1}\big), \qquad \text{vs}_T = V_T
+\]
+
+\[
+\text{pg_advantages}_t = \rho_t \big(r_t + \gamma_t \, \text{vs}_{t+1} - V_t\big)
+\]
+
+<p>
+  Unrolled, \(\text{vs}_t = V_t + \sum_{k=t}^{T-1} \big(\prod_{i=t}^{k-1} \gamma_i c_i\big) \delta_k\):
+  the TD errors ahead are summed with discounts and with the <em>trace</em> coefficients
+  \(c_i\), which shrink where the target policy is less likely than the behaviour policy to take
+  the observed action. Only upper clips are applied; small ratios are kept as they are. A few
+  conventions to note:
+</p>
+<ul>
+  <li>
+    \(\bar\rho\) (<code>rho_bar</code>) truncates the weight of the TD errors and of the policy
+    gradient, \(\bar c\) (<code>c_bar</code>) truncates the traces, and \(\lambda\)
+    (<code>lam</code>) multiplies the traces <em>after</em> clipping (Remark 2 of the paper).
+    The original IMPALA code and rlax accept a separate threshold for the policy-gradient
+    weight (<code>clip_pg_rho_threshold</code>) and fix \(\bar c = 1\). This challenge uses
+    \(\bar\rho\) for both weights, like the paper's equations, and makes \(\bar c\) a parameter.
+  </li>
+  <li>
+    The policy gradient bootstraps from \(\text{vs}_{t+1}\), the V-trace target of the next
+    state (and from \(V_T\) at the last step), for every \(\lambda\). rlax's
+    <code>vtrace_td_error_and_advantage</code> uses \(\lambda\,\text{vs}_{t+1} + (1-\lambda)V_{t+1}\)
+    instead; the two agree when \(\lambda = 1\).
+  </li>
+  <li>
+    On-policy (all ratios 1) with \(\bar\rho = \bar c = \lambda = 1\), \(\text{vs}_t\) is the
+    bootstrapped discounted return \(r_t + \gamma_t r_{t+1} + \dots + (\prod \gamma_i) V_T\), cut
+    at episode ends, and \(\text{pg_advantages}_t = \text{vs}_t - V_t\).
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>T</code> = 3, <code>N</code> = 2, <code>gamma</code> = 0.5, <code>rho_bar</code> = 2,
+  <code>c_bar</code> = 1, <code>lam</code> = 1 and <code>bootstrap_value</code> = [1.0, 2.0]. The
+  log-probabilities are the float32 natural logarithms of these probabilities, so the ratios are
+  (to within float32 rounding) the matrix on the right:
+</p>
+
+\[
+\mu = \begin{bmatrix} 0.5 & 0.8 \\ 0.2 & 0.25 \\ 0.8 & 0.1 \end{bmatrix}, \quad
+\pi = \begin{bmatrix} 0.5 & 0.4 \\ 0.8 & 0.25 \\ 0.4 & 0.4 \end{bmatrix}, \quad
+\text{ratio} = \begin{bmatrix} 1 & 0.5 \\ 4 & 1 \\ 0.5 & 4 \end{bmatrix}
+\]
+
+\[
+\text{rewards} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 1 \end{bmatrix}, \quad
+\text{values} = \begin{bmatrix} 0.5 & 1 \\ 1 & 0.5 \\ 0.5 & 1 \end{bmatrix}, \quad
+\text{dones} = \begin{bmatrix} 0 & 0 \\ 0 & 1 \\ 0 & 0 \end{bmatrix}
+\]
+
+\[
+\text{vs} = \begin{bmatrix} 0.875 & 0.75 \\ -0.25 & 1 \\ 1 & 3 \end{bmatrix}, \quad
+\text{pg_advantages} = \begin{bmatrix} 0.375 & -0.25 \\ -1 & 0.5 \\ 0.5 & 2 \end{bmatrix}
+\]
+
+<p>
+  In trajectory 0, the ratio 4 at <code>t</code> = 1 is clipped to \(\rho_1 = 2\) for the TD
+  error but to \(c_1 = 1\) for the trace:
+  \(\text{vs}_1 - V_1 = 2\,(0 + 0.5 \cdot 0.5 - 1) + 0.5 \cdot 1 \cdot (1 - 0.5) = -1.25\). In
+  trajectory 1 the episode ends at <code>t</code> = 1, so \(\delta_1 = 1 - 0.5 = 0.5\) ignores
+  \(V_2\), \(\text{pg_advantages}_1 = 0.5\) ignores \(\text{vs}_2\), and
+  \(\text{vs}_0 - V_0 = 0.5\,(0 + 0.5 \cdot 0.5 - 1) + 0.5 \cdot 0.5 \cdot 0.5 = -0.25\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>T</code> &le; 4,096, 1 &le; <code>N</code> &le; 65,536 and <code>T</code> &times; <code>N</code> &le; 16,777,216</li>
+  <li>0 &le; <code>gamma</code> &le; 1, 0 &le; <code>lam</code> &le; 1, 0 &lt; <code>rho_bar</code> &le; 2, 0 &le; <code>c_bar</code> &le; min(1, <code>rho_bar</code>), and \(\gamma\lambda\bar c \le 0.99\) unless <code>T</code> &le; 64</li>
+  <li>Log-probabilities lie in [&minus;30, 0], rewards in [&minus;10, 10], <code>values</code> and <code>bootstrap_value</code> in [&minus;50, 50]</li>
+  <li><code>behaviour_log_probs</code>, <code>target_log_probs</code>, <code>rewards</code>, <code>values</code> and <code>bootstrap_value</code> are float32; <code>dones</code> is uint8 (0 or 1)</li>
+  <li>Performance is measured with <code>T</code> = 128, <code>N</code> = 65,536, <code>gamma</code> = 0.99, <code>rho_bar</code> = 1, <code>c_bar</code> = 1, <code>lam</code> = 1</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1802.01561">IMPALA: Scalable Distributed Deep-RL with Importance Weighted Actor-Learner Architectures, Espeholt et al. (2018)</a>, Section 4</li>
+  <li><a href="https://arxiv.org/abs/1606.02647">Safe and Efficient Off-Policy Reinforcement Learning (Retrace), Munos et al. (2016)</a></li>
+  <li><a href="https://github.com/google-deepmind/scalable_agent/blob/master/vtrace.py">scalable_agent <code>vtrace.py</code></a>, the original IMPALA implementation</li>
+  <li><a href="https://github.com/google-deepmind/rlax/blob/master/rlax/_src/vtrace.py">rlax <code>vtrace.py</code></a></li>
+</ul>

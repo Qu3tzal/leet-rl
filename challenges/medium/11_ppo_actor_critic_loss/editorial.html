@@ -1,0 +1,250 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does a row really need?</summary>
+  <p>
+    You never need the whole softmax. With \(m = \max_j z_j\), \(s = \sum_j e^{z_j - m}\) and
+    \(t = \sum_j e^{z_j - m}(z_j - m)\), the log-probability of the action is
+    \(z_a - m - \log s\) and the entropy is \(\log s - t/s\). That is three running quantities
+    and one gathered logit per row, and everything after them is arithmetic on scalars.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    The logits are 90% of the input. Every extra pass over them (writing a log-softmax, an
+    exponential, a product) costs as much as the whole ideal kernel, and a float64 copy costs
+    twice that. How long does reading every input exactly once take at your GPU's bandwidth?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one kernel, then a tiny one</summary>
+  <p>
+    Give each thread block a share of the rows. It loads their logits once, computes the five
+    per-sample terms in registers and writes only five block sums. A second kernel, a single
+    block, adds the block sums in a fixed order and writes the six outputs. No atomics, so the
+    result is the same on every run.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: a row in pieces</summary>
+  <p>
+    If a row is streamed in pieces, or split across several threads, combine the pieces'
+    statistics. When the running max moves from \(m\) to \(m'\), every term \(e^{z - m}\) is
+    scaled by \(e^{m - m'}\), and in \(t\) every \((z - m)\) also shifts by \(m - m'\).
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written with whole-tensor operations in float64. It converts
+  the logits to a float64 copy, writes a float64 log-softmax, exponentiates it into another
+  \([B, A]\) tensor, multiplies the two into a fourth, and only then reduces. That is over
+  5 GB of memory traffic for 268 MB of logits. On top of it come the transcendentals: an RTX
+  4090 runs float64 at 1/64 of its float32 rate, and every logit goes through two float64
+  exponentials. Finally, the ratio, the two clipped terms, the value loss and the five means are
+  some 40 more small kernels, about 50 launches in all.
+</p>
+<p>
+  The work itself is tiny: a few dozen flops per logit. The problem is memory-bound, and the
+  floor is to read every input once: \(1{,}048{,}576 \times 64 \times 4\) bytes of logits plus
+  six \(B\)-vectors of 4 bytes (<code>actions</code>, <code>old_log_probs</code>,
+  <code>advantages</code>, <code>returns</code>, <code>old_values</code>, <code>values</code>),
+  268 MB + 25 MB = 294 MB. At the RTX 4090's ~1,000 GB/s that is a <strong>0.29 ms</strong>
+  floor. The hand-written CUDA kernel below takes 0.32 ms: it sustains close to 90% of the
+  card's nominal 1,008 GB/s.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, and no softmax tensor</h3>
+<p>
+  Hint 1's identities remove the materialized probabilities: the entropy needs \(s\) and \(t\),
+  the log-probability needs \(z_a\), \(m\) and \(s\). Keeping \(t\) relative to the row max (rather
+  than \(\sum e^{z-m} z\)) means \(H = \log s - t/s\) never subtracts two numbers the size of the
+  logits, so it stays accurate for logits near 100 and exactly 0 for a one-hot policy. The same
+  math in float32 eager PyTorch, with the reference's kernel structure, takes 2.6 ms, almost
+  4&times; faster, simply from halving every byte and leaving float64.
+</p>
+
+<h3>2. Let a compiler fuse it (PyTorch, JAX)</h3>
+<p>
+  Written this way, the computation is a textbook fusion target. In <code>solution.pytorch.py</code>,
+  <code>torch.compile</code> turns it into about eight kernels. The one that matters is a
+  <em>persistent reduction</em>: each thread block holds a group of full rows of 64 logits in registers
+  and computes \(m\), \(s\), \(t\) and the gathered logit in one read. The rest are small split
+  reductions over the per-row results.
+</p>
+<p>
+  The catch is shapes. Inductor only emits the persistent reduction and the split batch
+  reduction when <code>B</code> and <code>A</code> are static. With <code>dynamic=True</code> it
+  falls back to a looped row reduction and a <em>single-block</em> reduction of a million
+  values, and the call takes about 70 ms, seven times slower than the float64 reference. So the
+  solution compiles once per shape. A training run has a single minibatch shape, but the tests use about 20, more
+  than Dynamo's default of 8 recompiles. Beyond that limit it silently runs eagerly, hence the
+  raised <code>recompile_limit</code>.
+</p>
+<p>
+  <code>solution.jax.py</code> is the same code under <code>jax.jit</code>, and it shows how
+  much the compiler's pattern matching matters. XLA recognizes max &rarr; subtract &rarr; exp
+  &rarr; sum as a softmax and emits its dedicated softmax kernel. That kernel writes the shifted
+  logits back to memory as a \([B, A]\) tensor, which two later kernels re-read: about 1.2 ms in
+  isolation, against 0.8 ms without the rewrite.
+  A <code>jax.lax.optimization_barrier</code> on the row max blocks only that rewrite. What is
+  left is two passes over the logits: the max, then one multi-output reduction producing \(s\)
+  and \(t\). The gathered logit and all the elementwise math fuse into the small reductions
+  that follow. XLA does not merge the two passes into a single online pass, so JAX stays more than
+  twice as slow as the persistent reduction.
+</p>
+
+<h3>3. One pass over each row: the online merge</h3>
+<p>
+  A hand-written kernel should read each logit exactly once, so it has to build \(m\), \(s\) and
+  \(t\) while it streams, without knowing the row max in advance. Two disjoint pieces of a row,
+  with states \((m, s, t)\) and \((m_c, s_c, t_c)\), combine exactly with
+  \(m' = \max(m, m_c)\), \(\alpha = e^{m - m'}\), \(\beta = e^{m_c - m'}\):
+</p>
+\[
+s' = \alpha s + \beta s_c, \qquad
+t' = \alpha\big(t + s\,(m - m')\big) + \beta\big(t_c + s_c\,(m_c - m')\big)
+\]
+<p>
+  This is the online softmax of Milakov and Gimelshein, extended to the entropy's \(t\). A single
+  logit \(x\) is the state \((x, 1, 0)\), so the one <code>merge</code> function of
+  <code>solution.cu</code> both folds a new element into a running state and combines the states
+  of two threads. Every state it sees holds at least one real logit, so it is always finite and
+  no \(-\infty - (-\infty)\) can appear. The functional test with 4,000 increasing logits per row
+  keeps the running max moving, so a missing rescale or shift fails it.
+</p>
+
+<h3>4. The CUDA kernel: lanes per row and a butterfly</h3>
+<p>
+  <code>solution.cu</code> applies the merge at the finest grain. \(G\) consecutive lanes share a
+  row, with \(G\) the largest power of two \(\le A/4\), kept between 1 and 32 (16 for
+  <code>A</code> = 64: four logits per lane). Lane \(l\)
+  reads elements \(l, l+G, l+2G, \dots\), so each warp-wide load covers 32/\(G\) rows with \(G\)
+  consecutive floats each, fully coalesced. Each lane merges its elements, one at a time, into a
+  private \((m, s, t)\). Then \(\log_2 G\) rounds of <code>__shfl_xor_sync</code> merge the lanes'
+  states, so every lane ends with the row's statistics. The taken logit is picked out in
+  registers as it streams past, not re-read from memory: the lane that reads column \(a\) keeps
+  it, and the same butterfly sums it over the group. The group's first lane then computes the
+  remaining per-sample math (ratio, both surrogates, both value errors, entropy, k3, the clip
+  test) and adds the five per-sample terms to five per-thread accumulators. Nothing of size \(B\) is ever
+  written.
+</p>
+<p>
+  A grid-stride loop walks the rows with just enough blocks to fill the GPU once (from the
+  occupancy API), so there are only a few hundred partial sums. Its condition uses the warp's
+  first group, so all 32 lanes run the same iterations and every shuffle sees a full warp; a group
+  past the end redoes row <code>B</code> &minus; 1 and drops its terms. The logits are read with
+  <code>__ldcs</code> (streaming loads): each is read exactly once, and the streaming hint keeps
+  it from pushing the other inputs out of the caches (about 10% faster than a plain load).
+</p>
+
+<h3>5. A deterministic two-stage reduction</h3>
+<p>
+  Each block reduces its five accumulators with warp shuffles and shared memory and writes five
+  floats to a <code>__device__</code> array, which needs no allocation per call. A second,
+  one-warp kernel adds those partial sums in a fixed order, in double precision, and writes
+  <code>stats</code> and <code>loss</code>. The alternative, atomically adding every sample into
+  five global floats, is non-deterministic, serializes a million updates on five addresses, and
+  loses accuracy: the entropy sum grows to about 3.9 million, where adjacent float32 values are
+  0.25 apart.
+</p>
+<p>
+  The kernel runs at close to 90% of the nominal bandwidth even though each lane pays a merge,
+  with two exponentials, after every element: the arithmetic hides behind the memory traffic.
+  Further speedups, such as vectorized <code>float4</code> loads, would need special cases for
+  <code>A</code> and could save at most a few percent.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test (<code>B</code> = 1,048,576, <code>A</code> = 64),
+  measured on an RTX 4090 by <code>scripts/validate.py</code>. The GPU is shared with other work,
+  so these are typical values over several runs; a single run can come out 2&ndash;5&times; slower
+  when another process is busy.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, ~50 kernels, materialized softmax)</td><td>9.9 ms</td><td>1&times;</td></tr>
+    <tr><td>Float32 eager PyTorch, same structure (not shipped)</td><td>2.64 ms</td><td>3.7&times;</td></tr>
+    <tr><td>JAX: <code>jax.jit</code>, softmax rewrite blocked, two passes</td><td>1.03 ms</td><td>9.6&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, static shapes</td><td>0.44 ms</td><td>22&times;</td></tr>
+    <tr><td>CUDA: 16 lanes per row, butterfly merge, grid-stride</td><td>0.32 ms</td><td>31&times;</td></tr>
+    <tr><td>Bandwidth floor (294 MB at ~1,000 GB/s)</td><td>0.29 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The CUDA kernel is within 15% of the floor. The compiled PyTorch version pays for writing
+  and re-reading three per-row vectors and for eight launches. The ceiling is 9.9 / 0.29 &asymp; 34&times;:
+  the reference, slow as it is, runs a few dozen large kernels rather than thousands of tiny ones,
+  so bandwidth bounds the speedup, not launch overhead.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The surrogate is a <em>max</em> of the negated terms.</strong> PPO maximizes
+    \(\min(\rho \hat A, \mathrm{clip}(\rho)\hat A)\), a pessimistic bound. As a loss that is
+    \(\max(-\rho \hat A, -\mathrm{clip}(\rho)\hat A)\). Taking the min of the losses rewards the
+    policy for moving outside the trust region. Clipping caps the gain from moving, but it never
+    removes a penalty: with a negative advantage and a ratio above \(1+\epsilon\), the unclipped
+    term is kept.
+  </li>
+  <li>
+    <strong>Value clipping differs between libraries.</strong> CleanRL and OpenAI Baselines clip
+    the new prediction to <code>old_values</code> &plusmn; range and take the max of the clipped
+    and unclipped squared errors, times 0.5, reusing the policy's <code>clip_eps</code> as the
+    range. Stable-Baselines3 has a separate range (<code>clip_range_vf</code>, off by default) but
+    uses only the clipped prediction, without the max or the 0.5. This challenge is the CleanRL
+    form with a separate <code>vf_clip</code>. The tests catch the Stable-Baselines3 form, a clip
+    with <code>clip_eps</code>, a clip centered on the returns, and a missing 0.5.
+  </li>
+  <li>
+    <strong><code>approx_kl</code> direction.</strong> \((\rho - 1) - \log\rho\) estimates
+    \(\mathrm{KL}(\pi_{\text{old}}\|\pi)\) from samples of \(\pi_{\text{old}}\), and each term is
+    \(\ge 0\). The mirrored \((1/\rho - 1) + \log\rho\) has nearly the same mean when ratios are
+    symmetric around 1, so a test with every ratio above 1 is needed to tell them apart. So is
+    the plain \(-\log\rho\) (k1), which CleanRL logs as <code>old_approx_kl</code>.
+  </li>
+  <li>
+    <strong>\(0 \log 0\).</strong> With a logit gap above ~104, float32 softmax probabilities are
+    exactly 0, and \(-\sum p \log p\) computed from <code>softmax</code> and <code>log</code> gives
+    \(0 \cdot (-\infty) = \) NaN. Use \(\log s - t/s\), or multiply \(p\) by the log-softmax. For
+    the same reason, never form the ratio as a quotient of probabilities: the probability of a
+    rarely taken action underflows to 0.
+  </li>
+  <li>
+    <strong>Max subtraction.</strong> \(e^{z}\) overflows float32 above 88.7 and underflows below
+    -103. The test with rows near &plusmn;95 fails both naive versions.
+  </li>
+  <li>
+    <strong>Padded columns and rows.</strong> A kernel that rounds a row up to a fixed width and
+    pads it with \(-\infty\) gets the max and \(e^{z-m}\) right, but \(e^{z-m}(z-m)\) is then
+    \(0 \cdot (-\infty) =\) NaN: mask it. Padding with 0 is wrong: it adds \(e^{-m}\) to \(s\) for
+    every padded column (the <code>A</code> = 18 and <code>A</code> = 5 tests).
+    <code>solution.cu</code> never pads a row: \(G \le A\), so every lane starts from a real logit
+    and never reads past the end of the row. Rows past <code>B</code> must be dropped before the block
+    sums (the CUDA kernel's surplus groups redo row <code>B</code> &minus; 1 and discard their
+    terms), and the last partial block must not be skipped.
+  </li>
+  <li>
+    <strong>Do not re-normalize the advantages.</strong> CleanRL normalizes per minibatch before
+    this loss (<code>norm_adv</code>). Here that has already happened and the advantages are used
+    as given; a test with mean 3 and standard deviation 2 catches a second normalization.
+  </li>
+  <li>
+    <strong><code>clipfrac</code> is discontinuous.</strong> A ratio within rounding error of
+    \(1 \pm \epsilon\) could be counted either way, so the tests keep every ratio at least 0.1%
+    away from both bounds. The first-minibatch test (ratio exactly 1) checks that a ratio of 1 is
+    never counted.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> Per-sample float32 atomics (slow, non-deterministic,
+    inaccurate). <code>torch.compile(dynamic=True)</code> (69 ms) and hitting the recompile limit
+    (silently eager). XLA's softmax rewrite, which sends the shifted logits through memory
+    (step 2). Note too that
+    <code>row * A</code> reaches 2<sup>26</sup> at the largest shapes: it fits in an
+    <code>int</code>, but the CUDA kernel uses <code>size_t</code> for the row offset anyway.
+  </li>
+</ul>

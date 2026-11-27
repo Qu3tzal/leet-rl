@@ -1,0 +1,212 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: count sectors, not elements</summary>
+  <p>
+    DRAM is read in 32-byte sectors. A window of five consecutive rewards is 20 bytes: it lies in
+    one sector, or straddles two. So a whole n-step window costs barely more than a single random
+    element. What does the performance test then cost per sample, and how many bytes is that in
+    total?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: never materialize the [B, n] window</summary>
+  <p>
+    The reference builds an int64 index matrix, gathers into <code>[B, n]</code> tensors, converts
+    them to float64 and reduces them, one full pass over memory per operation. A single kernel can
+    hold each sample's window in registers: read the start, walk the <code>n</code> slots, write one
+    float.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the done flags decide what to read</summary>
+  <p>
+    After the first done of a window, no reward is needed, and if there is a done at all the
+    bootstrap value is not needed either. Read the flags first, and load only what still counts.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: change the order, not the work</summary>
+  <p>
+    The buffer (151 MB) is twice the size of the L2 cache, and the starts are random, so every
+    sector you need is a random DRAM access, the slowest kind. The targets do not care in which order
+    the samples are processed. What if neighbouring samples were processed together?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written with whole-tensor operations: an int64
+  <code>[B, n]</code> matrix of slots (with a 64-bit modulo), gathers of rewards and dones into
+  <code>[B, n]</code> tensors, conversions to float64, a mask, a broadcast product with the
+  discounts, a sum, and a separate gather of the bootstrap values. Profiled, that is 26 kernels:
+  the three gathers take 0.48 ms, and the elementwise passes and the reduction over the 20&ndash;40
+  MB temporaries another 0.43 ms. In all, about 0.95 ms.
+</p>
+<p>
+  The floor is set by how DRAM serves random reads. A sample needs only 37 useful bytes (its
+  index, 5 rewards, 5 done flags, one bootstrap value, its target): 39 MB for the performance test,
+  0.04 ms at the RTX 4090's ~1,000 GB/s. But memory moves whole 32-byte sectors. A 20-byte reward
+  window straddles two sectors half the time (1.5 sectors on average), the 5-byte done window
+  1.125, the bootstrap value one: 116 bytes of sectors per sample, <strong>130 MB</strong> with
+  the index and the target, 0.13 ms even at full bandwidth. And random sectors do not stream at
+  full bandwidth: a kernel that does nothing but read one random element of each of the three
+  arrays per sample takes about <strong>0.30&ndash;0.35 ms</strong>. That is the floor for any
+  kernel that visits the samples in the order given.
+</p>
+<p>
+  The L2 cache (72 MB) holds less than half of the buffer, so random visits rarely find a sector
+  still cached. Visited in slot order, neighbouring samples share sectors and DRAM pages instead, and
+  each touched sector is read once: 53% of the reward sectors, 89% of the done sectors and 39% of
+  the bootstrap sectors, 77 MB, plus 8 MB of indices and targets. That is <strong>0.085 ms</strong>
+  at full bandwidth, plus whatever it costs to put the samples in order. Ordering can therefore cut
+  the time at most three- to four-fold below the random-order floor (the CUDA solution reaches about
+  1.6&times;, because ordering costs time too). Even with free ordering, no implementation could beat
+  the reference by much more than ten times (0.95 / 0.085 ms): unlike a launch-bound Python loop,
+  the reference already spends half its time on the kind of random gathers that any solution needs.
+  The best solution here reaches about five.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fuse the window (PyTorch, <code>torch.compile</code>)</h3>
+<p>
+  Take the reference's formulation (the first done found by an <code>amin</code> over the
+  positions of the dones, then a masked discounted sum), in float32, and compile it. Inductor turns
+  the gathers, the reduction and the discounted sum into one kernel that keeps
+  each window in registers, so none of the <code>[B, n]</code> temporaries exist. Two details keep
+  the compiled function from recompiling for every test: <code>dynamic=True</code>, and passing
+  \(\gamma^0, \dots, \gamma^n\) as a small tensor computed on the GPU, whose length carries
+  <code>n</code>, instead of the Python floats and ints that <code>torch.compile</code> specializes on.
+  On its own this takes about 0.42 ms. The access pattern has not changed, so it stays close to
+  the random-gather floor.
+</p>
+
+<h3>2. One kernel, one window per sample (CUDA)</h3>
+<p>
+  The hand-written kernel does the same with full control. The CUDA <code>targets_kernel</code>
+  gives each thread one sample and walks its window forwards, adding each reward with a running
+  discount (multiplied by \(\gamma\) at every step, so no <code>pow</code> is needed). At each slot
+  it reads the reward, then the done flag, and returns as soon as the flag is set: no reward after
+  the first done is ever loaded, and only a thread that gets through all <code>n</code> slots
+  steps back to slot <code>i + n - 1</code> and loads its bootstrap value. The wrap-around needs no
+  modulo: since <code>i</code> &lt; <code>C</code> and <code>k</code> &lt; <code>C</code>, a window
+  passes the end of the buffer at most once, so the loop just resets the slot to 0 when it
+  reaches <code>C</code>.
+</p>
+<p>
+  Run on the starts in the order given (that is, without the ordering step of steps 3 and 4, measured
+  separately), it takes about 0.34&ndash;0.37 ms, right at the floor of 0.30&ndash;0.35 ms.
+  The early exit barely shows in the timing: with <code>n</code> = 5 and a done probability of
+  0.01, only 4.9% of the windows contain a done, and the rewards they skip mostly sit in sectors
+  that are fetched anyway. (The serial dependency the early exit creates in the loop, where each
+  step's load waits for the previous done flag, does not cost anything here either: a million threads
+  give the GPU plenty of other loads to overlap.) Going further, a cache hint asking the L2 to keep
+  the 16 MB of done flags resident is worth only a few percent; none of the solutions uses one.
+</p>
+
+<h3>3. Visit the samples in slot order (PyTorch)</h3>
+<p>
+  This is the step that matters. Sort the starts first (<code>torch.sort</code> returns the sorted
+  starts and the permutation), process sample <code>j</code> of the sorted order, and write its
+  target to <code>targets[perm[j]]</code>. Consecutive threads now read neighbouring windows: one
+  sector serves several samples, a warp's loads fall in a few DRAM pages, and the buffer is
+  swept roughly in order. The sort of 1M keys costs ~0.09 ms of its own, yet the compiled PyTorch
+  solution drops from about 0.42 ms (step 1, starts in the order given) to 0.30 ms in all.
+</p>
+
+<h3>4. Bucket instead of sort (CUDA)</h3>
+<p>
+  Locality does not need a total order, only that samples starting near each other are processed
+  together. A counting sort into 65,536 buckets of 256 slots does that in three cheap passes over
+  the 4 MB of indices: a histogram with <code>atomicAdd</code>, bucket offsets, and a scatter in
+  which each sample claims the next free position of its bucket. The offsets do not even need a
+  grid-wide prefix sum: each warp scans its 32 bucket counts with shuffles and reserves room for
+  all of them with one <code>atomicAdd</code> on a global counter, so groups of 32 buckets land in
+  arbitrary order, which costs almost no locality: each group still covers 8,192 consecutive slots.
+  Profiled, the histogram, offsets and scatter take about
+  18, 2 and 43 &micro;s and the window kernel 111 &micro;s (against 0.34&ndash;0.37 ms for the
+  same kernel on the starts in the order given, step 2), for 0.20 ms in all.
+</p>
+<p>
+  One trap on the way: allocating the workspace with <code>cudaMallocAsync</code> on every call
+  added ~0.1 ms, because the default memory pool hands its memory back to the driver at every
+  synchronization. The solution keeps a workspace across calls instead.
+</p>
+
+<h3>5. JAX</h3>
+<p>
+  The JAX solution is the window formulation of step 1 with <code>lax.sort_key_val</code> for the
+  ordering and <code>.at[perm].set</code> to undo it. With <code>n</code> static, XLA fuses the
+  gathers into the reductions. Its kernels (the sort, one fused gather-and-reduce, the scatter back)
+  take about 0.21 ms; the rest of the measured time is dispatch overhead.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, typical of two <code>validate.py</code> runs, measured on an RTX 4090 (shared with other work, so expect &plusmn;10%):</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference ([B, n] int64 slots, float64 temporaries)</td><td>0.95 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: window formulation, sorted, fused by XLA</td><td>0.31&ndash;0.41 ms</td><td>2.3&ndash;3.1&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.sort</code> + compiled window function</td><td>0.30 ms</td><td>3.2&times;</td></tr>
+    <tr><td>CUDA: bucketed counting sort + one thread per sample</td><td>0.20 ms</td><td>4.8&times;</td></tr>
+    <tr><td>Random-order floor (one random element of each array per sample, measured)</td><td>0.30&ndash;0.35 ms</td><td></td></tr>
+    <tr><td>Slot-order floor (85 MB of touched sectors at ~1,000 GB/s)</td><td>0.085 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The done step's own reward counts.</strong> The mask for reward \(k\) is
+    \(\prod_{j \lt k}\), not \(\prod_{j \le k}\): <code>dones[i]</code> = 1 says that the
+    transition in slot <code>i</code> ended the episode, not that its reward belongs to another one.
+    Only the rewards after it, and the bootstrap, are dropped.
+  </li>
+  <li>
+    <strong>Bootstrap from slot <code>i + n - 1</code>.</strong> <code>bootstrap_q[i]</code> already
+    is the value of the state <em>after</em> slot <code>i</code>, so the value of \(s_{i+n}\) is
+    stored in slot <code>i + n - 1</code>. Reading slot <code>i + n</code> is an off-by-one that
+    only shows when values differ from slot to slot. And it is discounted by \(\gamma^n\), not
+    \(\gamma^{n-1}\).
+  </li>
+  <li>
+    <strong>Wrap-around.</strong> Every index is taken mod <code>C</code>, including the bootstrap
+    slot. Clamping to <code>C</code> &minus; 1, wrapping with <code>&ge; C &minus; 1</code>, or
+    reducing mod <code>C</code> &minus; 1 all pass tests whose windows never reach the end of the
+    buffer. The tests include every window that crosses slot <code>C</code> &minus; 1 and the one
+    that ends exactly on it.
+  </li>
+  <li>
+    <strong>Done conventions.</strong> Some codebases store "this observation starts a new
+    episode" instead of "this transition ended the episode"; reading the flag of the next slot
+    shifts every boundary by one. And a time-limit <em>truncation</em> should still bootstrap (from
+    the value of the truncated state); this challenge has terminations only, so every done stops the
+    bootstrap. See Pardo et al.,
+    <a href="https://arxiv.org/abs/1712.00378">Time Limits in Reinforcement Learning</a>.
+  </li>
+  <li>
+    <strong>Windows longer than 32 steps.</strong> Packing a window's done flags into a 32-bit mask
+    (a warp ballot, or a loop of shifts followed by <code>__ffs</code>) is a neat way to find the
+    first done, but <code>n</code> goes up to 64: a done at position 32 or later silently
+    disappears, and the target then bootstraps across an episode boundary. Use a 64-bit mask
+    (<code>__ffsll</code>) or a plain minimum. A test places the only done of each 64-step window
+    at every position in turn.
+  </li>
+  <li>
+    <strong>Powers of gamma.</strong> \(\gamma^0 = 1\) even for \(\gamma = 0\);
+    <code>exp(k * log(gamma))</code> gives \(\exp(0 \cdot -\infty)\) = NaN there. Running products
+    are exact enough: float32 is fine for 65 terms.
+  </li>
+  <li>
+    <strong>Scans along a short inner dimension.</strong> The first draft of the reference built the
+    mask with <code>torch.cumprod</code> over the 6 columns of a <code>[B, 6]</code> float64
+    tensor: 13.6 ms, over 90% of its run time, for a scan PyTorch implements poorly when the scanned
+    dimension is short and innermost. The first done, found by a reduction, gives the same mask in a
+    fraction of that.
+  </li>
+  <li>
+    <strong>Undo the permutation.</strong> After sorting, sample <code>j</code> of the sorted order
+    belongs in <code>targets[perm[j]]</code>. Writing <code>targets[j]</code> passes only when the
+    indices happen to be sorted already.
+  </li>
+</ul>

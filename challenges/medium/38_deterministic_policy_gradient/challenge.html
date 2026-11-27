@@ -1,0 +1,144 @@
+<p>
+  Compute the actor update of DDPG: the <em>deterministic policy gradient</em>. DDPG is the
+  off-policy member of the actor-critic family. It keeps a replay buffer, so it can learn from
+  transitions collected by any policy and take many gradient steps per environment step, and it
+  learns a Q-function \(Q(s, a)\) instead of a state-value function. Its policy is a deterministic
+  network \(\mu(s)\). Instead of the likelihood-ratio gradient of REINFORCE and PPO, the actor
+  climbs the critic: it backpropagates \(-Q(s, \mu(s))\) through the frozen critic into the action,
+  and on through the actor into its parameters. Every DDPG training step samples a minibatch of
+  states from the replay buffer, updates the critic toward its TD target, then runs this update.
+  TD3, TD3+BC and (with an entropy term) SAC reuse the same chain rule through the critic.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(states, Wa1, ba1, Wa2, ba2, Wq1, bq1, wq2, bq2, actor_loss, grad_Wa1, grad_ba1, grad_Wa2, grad_ba2, max_action, B, S, D, H)</code> with the signature unchanged</li>
+  <li>Write the loss into <code>actor_loss</code> (shape <code>[1]</code>) and the gradient of the loss with respect to each actor parameter into <code>grad_Wa1</code>, <code>grad_ba1</code>, <code>grad_Wa2</code>, <code>grad_ba2</code> (each the shape of its parameter)</li>
+  <li>The critic is frozen: compute no gradient for <code>Wq1</code>, <code>bq1</code>, <code>wq2</code>, <code>bq2</code>, and do not modify any input</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  All tensors are float32 and row-major. A weight matrix is stored <code>[in, out]</code>, so a
+  layer is <code>x @ W + b</code>. Row \(b\) of <code>states</code> (<code>[B, S]</code>) is the
+  state \(s_b\). The actor has one hidden layer of <code>H</code> units:
+  <code>Wa1</code> is <code>[S, H]</code>, <code>ba1</code> <code>[H]</code>, <code>Wa2</code>
+  <code>[H, D]</code>, <code>ba2</code> <code>[D]</code>:
+</p>
+
+\[
+z_1 = s\,W_{a1} + b_{a1}, \qquad h_1 = \mathrm{relu}(z_1), \qquad
+z_2 = h_1 W_{a2} + b_{a2}, \qquad a = \mu(s) = \text{max_action} \cdot \tanh(z_2)
+\]
+
+<p>
+  The critic also has one hidden layer of <code>H</code> units. Its input is the concatenation
+  \([s, a]\) of the state and the action, so <code>Wq1</code> is <code>[S + D, H]</code>: its first
+  <code>S</code> rows \(W_{q1}^{s}\) multiply the state and its last <code>D</code> rows
+  \(W_{q1}^{a}\) multiply the action. <code>bq1</code> and <code>wq2</code> are <code>[H]</code>
+  and <code>bq2</code> is <code>[1]</code>:
+</p>
+
+\[
+z_q = [s, a]\,W_{q1} + b_{q1} = s\,W_{q1}^{s} + a\,W_{q1}^{a} + b_{q1}, \qquad
+Q(s, a) = \mathrm{relu}(z_q) \cdot w_{q2} + b_{q2}
+\]
+
+\[
+\text{actor_loss} = L = -\frac{1}{B} \sum_{b=0}^{B-1} Q\big(s_b, \mu(s_b)\big)
+\]
+
+<p>
+  Only the actor's parameters receive gradients; the critic's parameters are constants, but the
+  gradient still flows through the critic <em>into the action</em>. Applying the chain rule row by
+  row (\(\odot\) is the elementwise product, and \(\mathrm{relu}'(x) = 1\) if \(x \gt 0\), else 0,
+  so \(\mathrm{relu}'(0) = 0\) as in PyTorch's autograd):
+</p>
+
+\[
+\frac{\partial L}{\partial a_b} = -\frac{1}{B}\,\big(\mathrm{relu}'(z_{q,b}) \odot w_{q2}\big)\,{W_{q1}^{a}}^{\top}
+= -\frac{1}{B}\,\nabla_a Q(s_b, a_b)
+\qquad \text{(a row of } D \text{ numbers: the critic's action gradient)}
+\]
+
+\[
+\delta_{2,b} = \frac{\partial L}{\partial z_{2,b}} = \text{max_action} \cdot \big(1 - \tanh^2(z_{2,b})\big) \odot \frac{\partial L}{\partial a_b},
+\qquad
+\delta_{1,b} = \frac{\partial L}{\partial z_{1,b}} = \big(\delta_{2,b}\, W_{a2}^{\top}\big) \odot \mathrm{relu}'(z_{1,b})
+\]
+
+\[
+\text{grad_Wa2} = h_1^{\top} \delta_2, \qquad \text{grad_ba2} = \sum_b \delta_{2,b}, \qquad
+\text{grad_Wa1} = s^{\top} \delta_1, \qquad \text{grad_ba1} = \sum_b \delta_{1,b}
+\]
+
+<p>
+  Every weight gradient is a sum over the batch (\(dW = X^{\top}\delta\)), and the \(1/B\) of the
+  mean is inside \(\delta\). Note the two places where <code>max_action</code> appears: in the
+  action fed to the critic, and in the chain rule, where \(\tanh'(z_2) = 1 - \tanh^2(z_2)\) uses
+  the unscaled \(\tanh(z_2) = a / \text{max_action}\). The output bias <code>bq2</code> shifts the
+  loss but has no effect on any gradient.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>S</code> = 2, <code>D</code> = 1, <code>H</code> = 2,
+  <code>max_action</code> = 2, and
+</p>
+
+\[
+\text{states} = \begin{bmatrix} 1 & -1 \\ 0.5 & 2 \end{bmatrix}, \quad
+W_{a1} = \begin{bmatrix} 1 & -1 \\ 0.5 & 1 \end{bmatrix}, \quad
+b_{a1} = \begin{bmatrix} 0 & 0.5 \end{bmatrix}, \quad
+W_{a2} = \begin{bmatrix} 1 \\ -0.25 \end{bmatrix}, \quad
+b_{a2} = \begin{bmatrix} 0 \end{bmatrix}
+\]
+
+\[
+W_{q1} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & -1 \end{bmatrix}, \quad
+b_{q1} = \begin{bmatrix} 0 & 0 \end{bmatrix}, \quad
+w_{q2} = \begin{bmatrix} 1 & 2 \end{bmatrix}, \quad
+b_{q2} = \begin{bmatrix} 0.5 \end{bmatrix}
+\]
+
+<p>
+  the actor's pre-activations are \(z_1 = \begin{bmatrix} 0.5 & -1.5 \\ 1.5 & 2 \end{bmatrix}\)
+  (hidden unit 1 is off for sample 0), \(z_2 = [0.5, 1]\) and the actions are
+  \(a = 2\tanh(z_2) = [0.9242343, 1.5231883]\). The critic's pre-activations are
+  \(z_q = \begin{bmatrix} 1.9242343 & -1.9242343 \\ 2.0231883 & 0.4768117 \end{bmatrix}\), so
+  \(Q = [2.4242343, 3.4768117]\). For sample 0 only critic unit 0 is on, and
+  \(\partial L / \partial a_0 = -\tfrac{1}{2}(1 \cdot 1) = -0.5\): a larger action would raise
+  \(Q\). For sample 1 both units are on, and unit 1 (action weight \(-1\), output weight 2)
+  dominates: \(\partial L / \partial a_1 = -\tfrac{1}{2}(1 \cdot 1 + 2 \cdot (-1)) = 0.5\). The
+  outputs are:
+</p>
+
+<pre>
+actor_loss = [-2.9505230]
+grad_Wa1   = [[-0.5764606, -0.0524968],
+              [ 1.6263964, -0.2099872]]
+grad_ba1   = [-0.3664734, -0.1049936]
+grad_Wa2   = [[0.2367376],
+              [0.8399487]]
+grad_ba2   = [-0.3664734]
+</pre>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 65,536, 1 &le; <code>S</code> &le; 128, 1 &le; <code>D</code> &le; 32, 1 &le; <code>H</code> &le; 512</li>
+  <li>0 &lt; <code>max_action</code> &le; 10</li>
+  <li>All tensors are float32. States are O(1); the weights are of order \(1/\sqrt{\text{fan-in}}\), but output pre-activations \(z_2\) can reach several hundred (saturated <code>tanh</code>)</li>
+  <li>No hidden pre-activation (\(z_1\) or \(z_q\)) lies within float32 rounding error of 0: each is either exactly 0 (integer-valued tests) or away from 0 by at least \(2 \times 10^{-5}\) times the sum of the absolute values of its terms, so the ReLU masks never depend on rounding</li>
+  <li>Outputs are compared with an absolute tolerance of \(10^{-6}\) plus a relative tolerance of \(10^{-4}\): plain float32 arithmetic in any summation order passes, TF32 matrix products do not</li>
+  <li>Performance is measured with <code>B</code> = 65,536, <code>S</code> = 17, <code>D</code> = 6, <code>H</code> = 256, <code>max_action</code> = 1</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://proceedings.mlr.press/v32/silver14.html">Deterministic Policy Gradient Algorithms, Silver et al. (2014)</a></li>
+  <li><a href="https://arxiv.org/abs/1509.02971">Continuous Control with Deep Reinforcement Learning (DDPG), Lillicrap et al. (2015)</a></li>
+  <li><a href="https://arxiv.org/abs/1802.09477">Addressing Function Approximation Error in Actor-Critic Methods (TD3), Fujimoto et al. (2018)</a></li>
+  <li><a href="https://spinningup.openai.com/en/latest/algorithms/ddpg.html">OpenAI Spinning Up: Deep Deterministic Policy Gradient</a></li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/ddpg_continuous_action.py">CleanRL <code>ddpg_continuous_action.py</code></a> (the actor update is <code>actor_loss = -qf1(obs, actor(obs)).mean()</code>)</li>
+</ul>

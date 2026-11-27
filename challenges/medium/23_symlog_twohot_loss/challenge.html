@@ -1,0 +1,105 @@
+<p>
+  Compute DreamerV3's symlog two-hot loss and decode its prediction for a batch of reward or value
+  heads. Instead of regressing a scalar, DreamerV3 trains its reward predictor (on every replayed
+  step) and its critic (on every imagined step, against &lambda;-returns) as classifiers over
+  <code>K</code> bins evenly spaced in <em>symlog</em> space: the loss is a cross-entropy against a
+  "two-hot" encoding of the target, and the prediction is the expected bin value mapped back with
+  <em>symexp</em>. Because the gradient of a cross-entropy is bounded whatever the target's scale,
+  the same hyperparameters work for rewards of 0.001 and of 10,000; TD-MPC2 and other agents
+  reuse the same head.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(logits, targets, loss, prediction, low, high, B, K)</code> with the signature unchanged</li>
+  <li><code>logits</code> has shape <code>[B, K]</code> (row-major, one row per prediction) and <code>targets</code> shape <code>[B]</code> (raw, unsquashed scalars)</li>
+  <li>Write the per-row cross-entropy into <code>loss</code> and the decoded prediction into <code>prediction</code>, both of shape <code>[B]</code> (no reduction over the batch)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>The squashing function and its inverse (natural logarithm):</p>
+\[
+\operatorname{symlog}(x) = \operatorname{sign}(x)\,\ln(1 + |x|), \qquad
+\operatorname{symexp}(x) = \operatorname{sign}(x)\,(e^{|x|} - 1)
+\]
+<p>
+  The <code>K</code> bins live in symlog space, evenly spaced with both endpoints included:
+</p>
+\[
+b_k = \text{low} + k\,\Delta, \qquad \Delta = \frac{\text{high} - \text{low}}{K - 1}, \qquad k = 0, \dots, K - 1
+\]
+<p>
+  For each row, squash the target and clamp it to the bin range,
+  \(y = \min(\max(\operatorname{symlog}(\text{target}), \text{low}), \text{high})\), and encode it
+  as the two-hot distribution
+</p>
+\[
+\operatorname{twohot}(y)_k = \max\!\left(0,\; 1 - \frac{|y - b_k|}{\Delta}\right)
+\]
+<p>
+  Only the two bins around \(y\) get weight. With \(u = (y - \text{low}) / \Delta \in [0, K - 1]\),
+  the position of \(y\) measured in bins, \(j = \min(\lfloor u \rfloor, K - 2)\) and \(w = u - j\):
+  bin \(j\) gets \(1 - w\), bin \(j + 1\) gets \(w\), every other bin gets 0, and the weights sum
+  to 1. A \(y\) exactly on a bin puts all its weight on that bin; in particular \(y = \text{high}\)
+  (and every target clamped to it) puts weight 1 on bin \(K - 1\), and \(y = \text{low}\) weight 1
+  on bin 0. With \(x\) the row of logits and \(p = \operatorname{softmax}(x)\):
+</p>
+\[
+\text{loss} = -\sum_{k=0}^{K-1} \operatorname{twohot}(y)_k \,\log p_k,
+\qquad \log p_k = x_k - \log \sum_{i=0}^{K-1} e^{x_i}
+\]
+\[
+\text{prediction} = \operatorname{symexp}\!\left(\sum_{k=0}^{K-1} p_k\, b_k\right)
+\]
+<p>
+  The expectation is taken in symlog space and only then mapped back, as in the first version of
+  the DreamerV3 paper (2023), its original code and TD-MPC2. (The 2024 revision of the paper and
+  later releases of the DreamerV3 code switch to a "symexp two-hot" variant that places the bins at
+  symexp-spaced raw values and interpolates and averages in raw space; that variant gives
+  different results and is not the one asked for here.)
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>K</code> = 5, <code>low</code> = &minus;2 and <code>high</code> = 2,
+  the bins are \([-2, -1, 0, 1, 2]\) and \(\Delta = 1\):
+</p>
+\[
+\text{logits} = \begin{bmatrix}
+0 & 0 & 0 & 0 & 0 \\
+0 & 0 & 1 & 2 & 1 \\
+2 & 1 & 0 & -1 & -2 \\
+-1 & 0 & 1 & 2 & 3
+\end{bmatrix}, \quad
+\text{targets} = \begin{bmatrix} 0 \\ 3 \\ -1 \\ 100 \end{bmatrix}
+\]
+<pre>
+loss       = [1.6094379, 1.0826511, 1.7587672, 0.4519144]
+prediction = [0.0000000, 0.9401125, -3.2713997, 3.2713997]
+</pre>
+<p>
+  Row 0: \(\operatorname{symlog}(0) = 0\) is bin 2, and uniform logits give loss \(\ln 5\) and
+  prediction 0. Row 1: \(\operatorname{symlog}(3) = \ln 4 \approx 1.386294\) lies between bins 3 and
+  4, with weights 0.613706 and 0.386294. Row 2: \(\operatorname{symlog}(-1) = -\ln 2\) gets weight
+  0.693147 on bin 1 and 0.306853 on bin 2. Row 3: \(\operatorname{symlog}(100) \approx 4.615\) is
+  clamped to <code>high</code>, so the loss is \(\log \sum_i e^{x_i} - x_4\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 262,144, 2 &le; <code>K</code> &le; 1,024 and <code>B</code> &times; <code>K</code> &le; 67,108,864</li>
+  <li>&minus;20 &le; <code>low</code> &lt; <code>high</code> &le; 20 (DreamerV3 uses <code>K</code> = 255 bins over [&minus;20, 20])</li>
+  <li><code>logits</code> are float32 with |<code>logits</code>| &le; 100; <code>targets</code> are any finite float32 values</li>
+  <li>Performance is measured with <code>B</code> = 262,144, <code>K</code> = 255, <code>low</code> = &minus;20, <code>high</code> = 20</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/2301.04104v1">Mastering Diverse Domains through World Models (DreamerV3), Hafner et al. (2023)</a>: symlog, the two-hot loss and the bins (version 1, Section "Critic Learning"; the 2024 revision describes the raw-space variant)</li>
+  <li><a href="https://github.com/danijar/dreamerv3">DreamerV3 reference implementation</a> (JAX): the discrete output distribution of the reward and critic heads (<code>DiscDist</code> in the 2023 releases; the current code uses the raw-space variant)</li>
+  <li><a href="https://github.com/nicklashansen/tdmpc2">TD-MPC2 implementation</a> (PyTorch): <code>two_hot</code>, <code>two_hot_inv</code> and <code>soft_ce</code> in <code>common/math.py</code> use this convention, in the index form above</li>
+  <li><a href="https://arxiv.org/abs/1911.08265">Mastering Atari, Go, Chess and Shogi by Planning with a Learned Model (MuZero), Schrittwieser et al. (2019)</a>: the first two-hot value and reward targets, over a different squashing function</li>
+  <li><a href="https://arxiv.org/abs/2310.16828">TD-MPC2: Scalable, Robust World Models for Continuous Control, Hansen et al. (2023)</a></li>
+  <li><a href="https://arxiv.org/abs/2403.03950">Stop Regressing: Training Value Functions via Classification for Scalable Deep RL, Farebrother et al. (2024)</a></li>
+</ul>

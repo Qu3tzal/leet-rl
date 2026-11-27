@@ -1,0 +1,130 @@
+<p>
+  Compute the Double DQN loss of a minibatch, together with the TD error of every transition. DQN
+  learns action values \(Q(s, a)\) by regressing them on a bootstrapped target computed with a
+  <em>target network</em>, a copy of the network that is only refreshed every few thousand steps.
+  At every training step it samples a minibatch of transitions \((s, a, r, s', d)\) from the replay
+  buffer, runs the online network on \(s\) and \(s'\) and the target network on \(s'\), and
+  minimizes the Huber loss of the TD errors: this is that last step. Double DQN changes one thing
+  in DQN's target: the <em>online</em> network selects the next action and the <em>target</em>
+  network evaluates it, instead of the target network doing both through a max. Taking the max of
+  noisy estimates systematically overestimates the true values; decoupling selection from
+  evaluation greatly reduces that bias. The TD errors are returned because prioritized experience
+  replay uses \(|\delta|\) as the new priorities of the sampled transitions.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(q, actions, rewards, dones, q_next_online, q_next_target, td_errors, loss, gamma, kappa, B, A)</code> with the signature unchanged</li>
+  <li>Write the TD error of every transition into <code>td_errors</code> (shape <code>[B]</code>) and the scalar loss into <code>loss</code> (shape <code>[1]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The minibatch holds <code>B</code> transitions in an environment with <code>A</code> discrete
+  actions. The three action-value matrices have shape <code>[B, A]</code> and are stored row-major:
+  row <code>b</code> belongs to transition <code>b</code>. Writing \(\theta\) for the online
+  network's parameters and \(\theta^-\) for the target network's:
+</p>
+<ul>
+  <li><code>q[b, a]</code> \(= Q_{b,a} = Q(s_b, a; \theta)\), the online network at the state;</li>
+  <li><code>q_next_online[b, a]</code> \(= Q'_{b,a} = Q(s'_b, a; \theta)\), the online network at the next state;</li>
+  <li><code>q_next_target[b, a]</code> \(= \bar{Q}'_{b,a} = Q(s'_b, a; \theta^-)\), the target network at the next state;</li>
+  <li><code>actions[b]</code> \(= a_b\) is the action taken, <code>rewards[b]</code> \(= r_b\) the reward received, and <code>dones[b]</code> \(= d_b = 1\) if \(s'_b\) is terminal.</li>
+</ul>
+
+\[
+a^*_b = \operatorname*{arg\,max}_{a} \, Q'_{b,a}, \qquad
+y_b = r_b + \gamma \, (1 - d_b) \, \bar{Q}'_{b,\,a^*_b}, \qquad
+\delta_b = Q_{b,\,a_b} - y_b
+\]
+
+\[
+H_\kappa(x) = \begin{cases} \tfrac{1}{2} x^2 & \text{if } |x| \le \kappa \\ \kappa \left(|x| - \tfrac{1}{2}\kappa\right) & \text{otherwise} \end{cases}
+\qquad\qquad
+\text{loss} = \frac{1}{B} \sum_{b=0}^{B-1} H_\kappa(\delta_b)
+\]
+
+<p>Write \(\delta_b\) into <code>td_errors[b]</code> and the loss into <code>loss[0]</code>. Conventions:</p>
+<ul>
+  <li>
+    <strong>Ties:</strong> when several actions share the largest value of row \(Q'_{b,\cdot}\),
+    \(a^*_b\) is the <strong>lowest</strong> such index (as <code>torch.argmax</code>,
+    <code>jnp.argmax</code> and <code>np.argmax</code> do). Compare the given float32 values exactly.
+  </li>
+  <li>
+    <strong>Double DQN, not DQN:</strong> the next value is \(\bar{Q}'_{b,a^*_b}\), the target
+    network's value of the online network's choice. It is generally <em>not</em>
+    \(\max_a \bar{Q}'_{b,a}\), the vanilla DQN target.
+  </li>
+  <li>
+    <strong>Terminals:</strong> <code>dones[b] = 1</code> means the episode ended with this
+    transition, so \(y_b = r_b\) and nothing is bootstrapped from \(s'_b\). Episodes cut by a time
+    limit (truncations) are stored with <code>dones[b] = 0</code> and bootstrap normally.
+  </li>
+  <li>
+    <strong>Sign:</strong> \(\delta_b\) is prediction minus target, so that
+    \(\partial\,\text{loss} / \partial Q_{b,a_b} = \operatorname{clip}(\delta_b, -\kappa, \kappa) / B\)
+    has the sign of \(\delta_b\) (RLlib's convention). The prioritized replay paper writes target
+    minus prediction; priorities use \(|\delta_b|\), so they are the same either way.
+  </li>
+  <li>
+    <strong>Huber:</strong> \(H_\kappa\) is <code>torch.nn.functional.huber_loss(..., delta=kappa)</code>,
+    which is \(\kappa\) times <code>smooth_l1_loss(..., beta=kappa)</code>. It is continuous at
+    \(|x| = \kappa\), where both branches equal \(\kappa^2 / 2\). With \(\kappa = 1\) it is the Nature
+    DQN's error clipping: the gradient of each term is the TD error clipped to \([-1, 1]\).
+  </li>
+  <li>
+    The loss is the plain mean over the <code>B</code> transitions: no importance-sampling
+    weights. In training, \(y_b\) is a constant: no gradient flows into the target network or
+    through the argmax. This challenge computes the forward values only.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>A</code> = 3, <code>gamma</code> = 0.5, <code>kappa</code> = 2,
+  <code>actions</code> = [1, 2, 0, 2], <code>rewards</code> = [1, 0, -1, 1] and
+  <code>dones</code> = [0, 0, 1, 0]:
+</p>
+
+\[
+\text{q} = \begin{bmatrix} 1 & 2 & 0.5 \\ 0 & -1 & 3 \\ 2 & 2 & 1 \\ 0.5 & 1.5 & -2 \end{bmatrix}, \quad
+\text{q_next_online} = \begin{bmatrix} 0.5 & 1.5 & 1 \\ 2 & 2 & 0 \\ 1 & 0 & 3 \\ -1 & -0.5 & -3 \end{bmatrix}, \quad
+\text{q_next_target} = \begin{bmatrix} 2 & 0.5 & 3 \\ 1 & 4 & -1 \\ 5 & 5 & 5 \\ 0 & -2 & 1 \end{bmatrix}
+\]
+
+<pre>
+td_errors = [0.75, 2.5, 3.0, -2.0]
+loss      = [2.3203125]
+</pre>
+
+<p>
+  The next actions are \(a^* = [1, 0, 2, 1]\): row 1 is a tie between actions 0 and 1, so action 0
+  wins. The targets are \(y = [1 + 0.5 \cdot 0.5,\; 0 + 0.5 \cdot 1,\; -1,\; 1 + 0.5 \cdot (-2)] =
+  [1.25, 0.5, -1, 0]\); transition 2 is terminal, so its target is its reward and its next-state
+  values are ignored. The taken values are \([2, 3, 2, -2]\), hence the TD errors. With
+  \(\kappa = 2\), the Huber terms are \([0.28125, 3, 4, 2]\): 0.75 is in the quadratic branch, 2.5
+  and 3 are in the linear branch, and \(-2\) is exactly at the threshold. Vanilla DQN would
+  bootstrap from the row maxima of <code>q_next_target</code> instead, giving
+  \(y = [2.5, 2, -1, 1.5]\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 2,097,152, 1 &le; <code>A</code> &le; 256 and <code>B</code> &times; <code>A</code> &le; 67,108,864</li>
+  <li>0 &le; <code>gamma</code> &le; 1 and 0 &lt; <code>kappa</code> &le; 100</li>
+  <li>0 &le; <code>actions[b]</code> &lt; <code>A</code> and <code>dones[b]</code> is 0 or 1</li>
+  <li><code>q</code>, <code>q_next_target</code> and <code>rewards</code> are finite with magnitude at most 20; <code>q_next_online</code> is finite</li>
+  <li><code>q</code>, <code>q_next_online</code>, <code>q_next_target</code> and <code>rewards</code> are float32, <code>actions</code> is int32 and <code>dones</code> is uint8</li>
+  <li>Performance is measured with <code>B</code> = 1,048,576, <code>A</code> = 18, <code>gamma</code> = 0.99, <code>kappa</code> = 1</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1509.06461">Deep Reinforcement Learning with Double Q-learning, van Hasselt, Guez and Silver (2015)</a></li>
+  <li><a href="https://www.nature.com/articles/nature14236">Human-level control through deep reinforcement learning, Mnih et al. (2015)</a>, the Nature DQN, with the target network and error clipping</li>
+  <li><a href="https://arxiv.org/abs/1511.05952">Prioritized Experience Replay, Schaul et al. (2015)</a></li>
+  <li><a href="https://github.com/google-deepmind/rlax">rlax</a>: <code>double_q_learning</code> and <code>huber_loss</code>, written for one transition and vmapped</li>
+  <li><a href="https://github.com/google/dopamine">Dopamine</a>: DQN agents with the Huber loss and \(\kappa = 1\)</li>
+</ul>

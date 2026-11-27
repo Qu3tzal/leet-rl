@@ -1,0 +1,117 @@
+<p>
+  Compute each token's log-probability and the entropy of the policy's next-token distribution
+  straight from a language model's final hidden states, fusing the LM head (the unembedding
+  matmul) with the softmax. Every update of RL fine-tuning for LLMs (PPO, GRPO, RLOO, DAPO) needs
+  \(\log \pi_\theta(\text{token})\) for every generated token, for the importance ratio and the KL
+  penalty, and usually the entropy, as a bonus or to monitor collapse. The logits in between are
+  an \(N \times V\) matrix: with a 151,936-entry vocabulary, one batch of 16,384 tokens holds
+  10 GB of float32 logits, often the largest tensor of the whole training step. Liger Kernel's
+  fused linear cross-entropy materializes them one chunk of tokens at a time. Apple's Cut
+  Cross-Entropy goes further: it reduces each tile of logits while the tile is still on chip,
+  so the logits never exist in memory. That is the kernel to write here.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(hidden, weight, tokens, log_probs, entropy, temperature, N, H, V)</code> with the signature unchanged</li>
+  <li>Write the log-probability of <code>tokens[i]</code> into <code>log_probs[i]</code> and the entropy of row <code>i</code>'s distribution into <code>entropy[i]</code>, both float32 of shape <code>[N]</code></li>
+  <li>The full <code>[N, V]</code> logits need not be materialized (and the fastest solutions never do)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>hidden</code> is <code>[N, H]</code> row-major: row <code>i</code> is the final hidden state
+  from which the model predicts <code>tokens[i]</code> (the usual one-position shift has already
+  been applied). <code>weight</code> is the LM-head matrix in PyTorch's <code>nn.Linear</code>
+  layout, <code>[V, H]</code> row-major with one row per vocabulary entry, and there is no bias.
+  With \(T\) the temperature, the tempered logits and their log-normalizer are
+</p>
+
+\[
+z_{i,v} = \frac{1}{T} \sum_{k=0}^{H-1} \text{hidden}_{i,k} \, \text{weight}_{v,k}, \qquad
+\log Z_i = \log \sum_{v=0}^{V-1} e^{z_{i,v}}
+\]
+
+\[
+\text{log_probs}_i = z_{i,\,\text{tokens}_i} - \log Z_i, \qquad
+\text{entropy}_i = -\sum_{v=0}^{V-1} p_{i,v} \log p_{i,v}, \quad p_{i,v} = e^{z_{i,v} - \log Z_i}
+\]
+
+<p>
+  The entropy is in nats and belongs to the same tempered distribution as the log-probabilities.
+  A term with \(p_{i,v} = 0\) contributes 0. Equivalently, with any reference point
+  \(m_i\) (such as \(\max_v z_{i,v}\)), \(s_i = \sum_v e^{z_{i,v} - m_i}\) and
+  \(u_i = \sum_v (z_{i,v} - m_i)\, e^{z_{i,v} - m_i}\):
+  \(\log Z_i = m_i + \log s_i\) and \(\text{entropy}_i = \log s_i - u_i / s_i\).
+</p>
+
+<h3>Precision</h3>
+<p>
+  The product of two bf16 numbers is exact in float32, so compute the dot products from the bf16
+  inputs with float32 accumulation: bf16 tensor cores (WMMA or <code>mma</code> in CUDA, cuBLAS
+  with a float32 output, or <code>preferred_element_type=jnp.float32</code> in JAX) are fine, in
+  any accumulation order. Do not round the logits, or <code>hidden / temperature</code>, to bf16
+  or fp16: that alone moves the log-probabilities by \(10^{-3}\) to \(10^{-1}\). Both outputs
+  must be within an absolute error of \(10^{-3}\) (plus \(10^{-5}\) relative) of a float64
+  softmax of float32 logits. The tests keep
+  \(\sum_k |\text{hidden}_{i,k}\,\text{weight}_{v,k}| / T \le 150\), or use small integers whose
+  logits are exact, so every float32 accumulation order stays well inside that tolerance.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>N</code> = 2, <code>H</code> = 8, <code>V</code> = 4, <code>temperature</code> = 0.5
+  and <code>tokens</code> = [0, 2]:
+</p>
+
+\[
+\text{hidden} = \begin{bmatrix}
+1 & 0.5 & 0 & -1 & 0.5 & 0 & 0 & 0.5 \\
+0 & 1 & -0.5 & 0 & 0 & -1 & 1.5 & 0
+\end{bmatrix}, \quad
+\text{weight} = \begin{bmatrix}
+1 & 0 & 0 & 0 & 1 & 0 & 0 & 0 \\
+0 & 1 & 0 & 0 & 0 & -1 & 0 & 0 \\
+0 & 0 & 1 & 0 & 0 & 0 & 1 & 0 \\
+0 & 0 & 0 & 1 & 0 & 0 & 0 & -1
+\end{bmatrix}
+\]
+
+<p>
+  The logits are \(\text{hidden} \cdot \text{weight}^\top\), and dividing by the temperature
+  doubles them:
+</p>
+
+\[
+\text{hidden} \cdot \text{weight}^\top = \begin{bmatrix} 1.5 & 0.5 & 0 & -1.5 \\ 0 & 2 & 1 & 0 \end{bmatrix}, \quad
+z = \begin{bmatrix} 3 & 1 & 0 & -3 \\ 0 & 4 & 2 & 0 \end{bmatrix}
+\]
+
+<p>
+  So \(\log Z_0 = \log(e^3 + e + 1 + e^{-3}) = 3.1719354\) and
+  \(\log Z_1 = \log(2 + e^4 + e^2) = 4.1586832\), and
+</p>
+
+<pre>
+log_probs = [-0.1719354, -2.1586832]
+entropy   = [ 0.5381394,  0.5146623]
+</pre>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>N</code> &le; 16,384; 8 &le; <code>H</code> &le; 8,192 and <code>H</code> is a multiple of 8; 1 &le; <code>V</code> &le; 262,144 and <code>V</code> &times; <code>H</code> &le; 2<sup>27</sup></li>
+  <li><code>hidden</code> and <code>weight</code> are bfloat16; <code>tokens</code> is int32 with 0 &le; <code>tokens[i]</code> &lt; <code>V</code></li>
+  <li>0.25 &le; <code>temperature</code> &le; 4</li>
+  <li>Performance is measured with <code>N</code> = 4,096, <code>H</code> = 2,048, <code>V</code> = 32,768, <code>temperature</code> = 1.0</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/2411.09009">Cut Your Losses in Large-Vocabulary Language Models (Cut Cross-Entropy), Wijmans et al. (2024)</a>, code at <a href="https://github.com/apple/ml-cross-entropy">apple/ml-cross-entropy</a></li>
+  <li><a href="https://arxiv.org/abs/2410.10989">Liger Kernel, Hsu et al. (2024)</a>, code at <a href="https://github.com/linkedin/Liger-Kernel">linkedin/Liger-Kernel</a> (fused linear cross-entropy)</li>
+  <li><a href="https://arxiv.org/abs/1805.02867">Online normalizer calculation for softmax, Milakov and Gimelshein (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness, Dao et al. (2022)</a></li>
+  <li><a href="https://arxiv.org/abs/2402.03300">DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models (GRPO), Shao et al. (2024)</a></li>
+  <li><a href="https://github.com/volcengine/verl">verl</a>: an RL-for-LLMs framework with fused log-prob and entropy kernels</li>
+</ul>

@@ -1,0 +1,217 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: two phases, and how little crosses between them</summary>
+  <p>
+    The returns of an episode depend only on its own row, but \(\hat{A}\) needs the mean and the
+    standard deviation of the whole batch. Since \(\mu\) and \(\sigma\) are constants,
+    \(\sum \log\pi \, \hat{A} = \sum \log\pi \, (A - \mu) / (\sigma + \varepsilon)\). Which few
+    numbers per episode are enough to finish the job without reading the data a second time?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the layout decides the parallelization</summary>
+  <p>
+    In the easy <em>Discounted Returns</em> challenge the data is time-major: one thread per
+    environment walks backwards in time, and the threads of a warp read consecutive addresses at
+    every step. Here an episode is a contiguous row. One thread per row would make the 32 threads of
+    a warp read 32 addresses <code>4 * T</code> bytes apart. Give each row a whole block (or warp)
+    instead, and make the backward recurrence parallel along the row.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the recurrence is a scan</summary>
+  <p>
+    A segment of steps maps "the return just after it" \(x\) to \(s + d\,x\), where \(s\) is the
+    segment's own discounted reward sum and \(d = \gamma^{\text{length}}\). Composing two adjacent
+    segments gives another such map, and composition is associative: a parallel scan computes every
+    \(G_t\) in \(O(\log T)\) depth.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: never touch the padding</summary>
+  <p>
+    With uniform episode lengths, half of the rows' storage is padding on average. You must write zeros there, but you
+    never need to read it: masked loads skip that memory entirely, and the zeros they return make
+    the scan produce \(G = 0\) in the padding for free.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference walks backwards through the <code>T</code> = 1,000 columns with three float64
+  operations per step: multiply, add, and a copy into a strided column of <code>G</code>. That is
+  3,000 kernel launches, each touching only 16,384 numbers. Then it builds float64 copies of every
+  input and gathers the valid steps with boolean indexing, which also forces a host
+  synchronization. It runs in about 14 ms, almost all of it launch overhead.
+</p>
+<p>
+  The work itself is one pass over memory. With lengths uniform in [1, 1,000] there are
+  \(K \approx N (T + 1) / 2 = 8.2\) million valid steps, and a solution must read 12 bytes for each
+  (reward, value, log-probability): 98 MB. It must also write all of <code>returns</code>, padding
+  included: 65.5 MB. It never has to read the padding. That is 164 MB, a
+  <strong>0.17 ms</strong> floor at the ~970 GB/s that a plain copy reaches on this RTX 4090
+  (0.16 ms at the nominal 1,000 GB/s). Reading the full rows would cost 262 MB. The arithmetic,
+  about 20 flops per step, is negligible.
+</p>
+
+<h2>Approach</h2>
+<h3>1. The scan as a matrix multiply (PyTorch)</h3>
+<p>
+  Returns-to-go are linear in the rewards: \(G = r M\) with the triangular matrix
+  \(M_{kt} = \gamma^{k-t}\) for \(k \ge t\). A single matmul replaces the 1,000-step loop, but it
+  does \(O(T^2)\) work per episode: 33 GFLOP here, about 0.65 ms of float32 SGEMM (TF32 is
+  disabled). <code>solution.pytorch.py</code> does it in chunks of 64 steps, like the chunked scans
+  of state-space models and linear attention. A 64 &times; 64 matmul gives the returns inside every
+  chunk. A small matmul over the 16 chunk totals gives the return at the start of each chunk. A
+  fix-up then adds the next chunk's start return, discounted by \(\gamma^{64 - j}\), to step
+  \(j\). The work drops to \(O(64\,T)\), and the matmul becomes memory-bound: about 150 &micro;s
+  to read and write 67 MB.
+</p>
+<p>
+  The masking and the statistics go through <code>torch.compile(dynamic=True)</code>, so the
+  \([N, T]\) validity mask is computed on the fly instead of being stored, and the fix-up, the
+  store of <code>returns</code> and the per-episode reductions fuse into one kernel. The reductions
+  are <em>per row</em> and the merge over episodes runs on vectors of length <code>N</code>. A
+  scalar reduction straight over \([N, T]\) compiled with dynamic shapes into a 45 ms kernel. The
+  result runs in 0.9 ms: still several passes over memory (masked and padded rewards, matmul in
+  and out, then the fused finish), but 15&times; faster than the reference.
+</p>
+
+<h3>2. The tempting port: one thread per episode</h3>
+<p>
+  Transplanting the time-major kernel, with one thread walking its row backwards and accumulating
+  its episode's sums, runs in 0.95 ms in our experiments (it is not among the solution files).
+  Every warp-wide load touches 32 rows, so it fetches 32 sectors of 32 bytes. Each sector holds 8
+  consecutive steps of one row, and the kernel only goes as fast as L1 and L2 manage to keep those
+  sectors around for the next 7 iterations. A warp also runs as long as its longest episode.
+</p>
+
+<h3>3. One block per episode, a parallel scan along the row (CUDA)</h3>
+<p>
+  <code>solution.cu</code> gives each episode a block of 256 threads. The loads are
+  <em>striped</em> (thread <code>tid</code> reads steps <code>tid</code>, <code>tid + 256</code>,
+  ...), so every warp-wide load is 128 contiguous bytes, and only steps \(t \lt L_n\) are read. All
+  three loads are issued up front. The rewards go through shared memory and come back
+  <em>blocked</em>: thread <code>tid</code> owns 4 consecutive steps. A skewed index, one padding
+  word every 32, keeps both access patterns free of bank conflicts. Each thread computes its
+  segment's discounted sum. A Kogge-Stone scan with warp shuffles then combines the segments:
+  they all have the same length, so the discount across one is the constant
+  \(g = \gamma^4\), and a lane only needs the powers \(g, g^2, g^4, \dots\). Warp totals cross
+  through shared memory. Each thread then replays its 4-step recurrence from the incoming carry,
+  writes the returns back to shared memory, and a striped pass stores them with coalesced writes
+  (zeros in the padding). The advantages stay in registers.
+</p>
+<p>
+  The episode kernel takes about 180 &micro;s in the profiler: the bandwidth floor. With the merge
+  kernel below (14 &micro;s), two launches and the synchronization that the runner's timing
+  includes, a whole call takes 0.21 ms.
+</p>
+
+<h3>4. Merging the batch statistics: a second, tiny kernel</h3>
+<p>
+  The normalization is a dependency between the phases: no loss term is known until every
+  episode is done. The episode kernel therefore writes 16 bytes per episode: its mean \(m_n\), its
+  centered sum of squares \(M_n = \sum (A - m_n)^2\), \(P_n = \sum \log\pi\) and
+  \(Q_n = \sum \log\pi\,(A - m_n)\), with the row still in registers for the second, centered
+  pass. One more block merges them with the parallel variance formula of
+  <a href="https://www.jstor.org/stable/2683386">Chan, Golub and LeVeque (1983)</a>:
+</p>
+\[
+\mu = \frac{1}{K}\sum_n L_n m_n, \qquad
+K\sigma^2 = \sum_n \left[M_n + L_n (m_n - \mu)^2\right], \qquad
+\sum \log\pi\,(A - \mu) = \sum_n \left[Q_n + (m_n - \mu) P_n\right]
+\]
+<p>
+  and <code>value_loss</code> = \(\sigma^2 + \mu^2\), since \(\sum A^2 = K(\sigma^2 + \mu^2)\). So
+  the policy loss never needs a second pass over the data. Centering inside each episode is
+  cheap insurance: the one-pass formula \(\sigma^2 = \overline{A^2} - \mu^2\) loses about
+  \(\log_{10}(1 + \mu^2/\sigma^2)\) digits to cancellation, which centered sums avoid. The tests
+  keep \(|\mu|\) below about \(3\sigma\), where that is under one digit and a float32 one-pass
+  formula still passes. With a badly offset critic, say \(|\mu| \approx 100\sigma\), about three
+  digits are left, already more error than the tolerance allows. A test cannot enforce this,
+  though: the float32 rounding of \(\mu\) itself, about \(10^{-7}|\mu|\), moves the policy loss
+  by that error times \(\overline{\log\pi}/\sigma\), so at such offsets even centered float32
+  sums (sequential ones in particular) would come too close to the tolerance. The
+  merge accumulates in float32 within each thread and each warp, and in float64 over the warp
+  totals. A first version that did every operation in float64 took 60&ndash;90 &micro;s: on a
+  GeForce card one SM has only 2 float64 units (1/64 of the float32 rate). The merge now takes
+  14 &micro;s. Folding it into the episode kernel (the last block to finish, detected with an
+  atomic counter, does the merge) would also save the second launch.
+</p>
+
+<h3>5. JAX: <code>associative_scan</code> along the rows</h3>
+<p>
+  <code>solution.jax.py</code> runs <code>jax.lax.associative_scan</code> on (decay, reward) pairs
+  along axis 1 with the segment-composition combine of Hint 3, then computes the centered batch
+  statistics in two fused reductions. XLA materializes the levels of the scan, so it moves several
+  times more memory than the hand-written CUDA kernels: about 1 ms.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, measured on an RTX 4090 (shared with other work, so expect some noise):</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 loop over time, 3 ops per step)</td><td>14.2 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: chunked matmul scan + compiled per-episode statistics</td><td>0.92 ms</td><td>15&times;</td></tr>
+    <tr><td>One thread per episode (experiment, not a solution file)</td><td>~0.95 ms</td><td>~15&times;</td></tr>
+    <tr><td>JAX: associative scan along the rows</td><td>0.85&ndash;1.08 ms</td><td>~15&times;</td></tr>
+    <tr><td>CUDA: one block per episode, warp-shuffle scan + merge kernel</td><td>0.21 ms</td><td>67&times;</td></tr>
+    <tr><td>Bandwidth floor (164 MB at ~970 GB/s)</td><td>0.17 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Select the padding away, never multiply it by zero.</strong> The padding holds huge
+    finite garbage: \((10^{25})^2\) overflows to \(\infty\), and \(\infty \cdot 0\) is NaN.
+    Scanning through the padding is just as wrong, since the garbage then flows back into
+    \(G_{L-1}\). And <code>returns</code> must be written as 0 in the padding: the output buffer
+    starts out as NaN.
+  </li>
+  <li>
+    <strong>Population, not sample, standard deviation.</strong> <code>torch.std</code> divides by
+    \(K - 1\) by default; the example (\(K = 8\)) already tells the difference
+    (\(-0.1754\) instead of \(-0.1875\)).
+  </li>
+  <li>
+    <strong>Where \(\varepsilon\) goes.</strong> It is \(\sigma + \varepsilon\), not
+    \(\sqrt{\sigma^2 + \varepsilon}\) nor \(\max(\sigma, \varepsilon)\); a test with
+    \(\varepsilon = 0.5\) tells them apart. Without \(\varepsilon\), constant advantages give
+    \(0/0\).
+  </li>
+  <li>
+    <strong>Constant advantages are ill-conditioned in float32.</strong> With \(\sigma = 0\),
+    \(\hat{A}\) is rounding noise divided by \(\sigma + \varepsilon\). A mean that is one ulp off
+    (<code>torch.mean</code> multiplies by \(1/K\); CUDA's <code>__fdividef</code> is an
+    approximate division) leaves \(A - \mu \approx 10^{-7}\), and with \(\varepsilon = 10^{-8}\)
+    that makes \(\hat{A} \approx \pm 1\). Real training code hits this whenever all returns in a
+    batch are equal. The tests use exactly zero advantages with \(\varepsilon = 10^{-8}\), and
+    constant nonzero ones only with \(\varepsilon = 0.1\).
+  </li>
+  <li>
+    <strong>Batch, not per-episode.</strong> The advantages are normalized with one mean and one
+    standard deviation for the whole batch, and the losses average over the \(K\) steps, not over
+    the episodes. The merge must cover <em>every</em> episode: a single 1,024-thread block that
+    reads one episode per thread, without a grid-stride loop, silently drops the rest. A test with
+    5,000 episodes catches that.
+  </li>
+  <li>
+    <strong>No \(\gamma^t\) factor</strong> on the policy term (Sutton and Barto's pseudocode has
+    one; implementations drop it), and no bootstrap from <code>values</code>: the episodes are
+    complete.
+  </li>
+  <li>
+    <strong>The "cumsum trick"</strong>, \(G_t = \gamma^{-t} \sum_{k \ge t} \gamma^k r_k\) with a
+    reversed <code>cumsum</code>, looks vectorized but divides by \(\gamma^t\). That is zero for
+    \(\gamma = 0\) and underflows float32 for \(\gamma = 0.8\) after about 400 steps. Two tests
+    reject it.
+  </li>
+  <li>
+    <strong>Performance:</strong> do not read the padding (it is a third of the bytes here); do not
+    spend float64 on per-element or per-episode work on a GeForce GPU; and when using
+    <code>torch.compile</code> with dynamic shapes, check the generated kernels, since a scalar
+    reduction over a 2-D tensor can come out serial.
+  </li>
+</ul>

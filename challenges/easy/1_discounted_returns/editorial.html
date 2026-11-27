@@ -1,0 +1,233 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what is actually sequential?</summary>
+  <p>
+    \(G_t\) needs \(G_{t+1}\), so each environment is a chain of <code>T</code> dependent steps. But
+    the <code>N</code> environments never interact: all of them can advance in parallel, one time
+    step at a time.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the kernel launches</summary>
+  <p>
+    A Python loop over <code>T</code> that issues a few tensor operations per step launches
+    thousands of tiny GPU kernels, and each launch costs a few microseconds however little it
+    does. Compare that with the time it takes just to read the inputs and write the output once at
+    the GPU's memory bandwidth.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one thread, one environment</summary>
+  <p>
+    Move the time loop inside a kernel. Give each thread one environment and let it walk from
+    <code>t = T - 1</code> down to 0 with \(G\) in a register. The data is time-major, so at every
+    step neighboring threads read neighboring addresses.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: a sum of \(\gamma^k r_k\) looks like a cumulative sum...</summary>
+  <p>
+    ...and \(G_t = \gamma^{-t} \sum_{k \ge t} \gamma^k r_k\) would turn the whole problem into one
+    <code>cumsum</code>. Before you write it, work out \(0.9^{1000}\) in float32, and what
+    \(\gamma = 0\) or an episode boundary does to it.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference walks backwards through time with four float64 tensor operations per step:
+  multiply the mask by \(\gamma\), multiply by the carry, add the reward, copy into the output. For
+  <code>T</code> = 2,048 that is over 8,000 kernel launches, and each one processes only 8,192
+  numbers, a fraction of a microsecond of memory traffic. The rest of each launch is the cost of
+  issuing it (Python, the PyTorch dispatcher, the CUDA driver: 3&ndash;4 &micro;s), so the GPU sits
+  idle most of the time, waiting for the next kernel. The loop is <em>launch-bound</em>.
+</p>
+<p>
+  The work itself is tiny. Every element of <code>rewards</code> (4 bytes) and <code>dones</code>
+  (1 byte) has to be read once and every element of <code>returns</code> (4 bytes) written once:
+  9 bytes &times; 2,048 &times; 8,192 = 151 MB for the performance test. At the RTX 4090's
+  ~1,000 GB/s that is a <strong>0.15 ms</strong> floor, 180&times; faster than the reference.
+  Discounted returns are memory-bound: the goal is a single pass over memory.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fewer launches per step (PyTorch)</h3>
+<p>
+  Precompute the per-step discount \(\gamma (1 - d_t)\) for the whole rollout in one vectorized
+  operation. The loop body then collapses to one fused multiply-add,
+  <code>torch.addcmul(r[t], disc[t], returns[t + 1], out=returns[t])</code>, that writes straight
+  into the output. Taking all row views with <code>unbind(0)</code> once also removes the Python
+  slicing from the loop. That gives one launch per step instead of four, and float32 instead of
+  float64: 7.6 ms, 3.6&times; the reference. It is still 2,048 launches at ~3.7 &micro;s each, so
+  launches remain the whole cost.
+</p>
+
+<h3>2. A tempting shortcut that does not work: the closed form</h3>
+<p>
+  For a rollout with no episode end and no bootstrap value, \(G_t = \gamma^{-t} S_t\) with
+  \(S_t = \sum_{k \ge t} \gamma^k r_k\), a reversed cumulative sum. One <code>cumsum</code> and a
+  division would replace the loop. It fails three ways:
+</p>
+<ul>
+  <li>
+    <strong>Underflow and overflow.</strong> \(\gamma^t\) falls below the smallest normal float32
+    (\(2^{-126}\)) from <code>t</code> = 829 for \(\gamma = 0.9\), and from <code>t</code> = 392
+    for \(\gamma = 0.8\). Below that it is a subnormal with fewer and fewer significant bits, and
+    from <code>t</code> = 987 (\(\gamma = 0.9\)) it is exactly 0, so \(S_t / \gamma^t\) becomes
+    0 / 0. Measured in float32 with \(\gamma = 0.9\): the returns are wrong from <code>t</code> =
+    869 and NaN from 987. With \(\gamma = 0\) it breaks at <code>t</code> = 1. float64 only
+    postpones the failure, to about 3,300 steps for \(\gamma = 0.8\). Multiplying by
+    \(\gamma^{-t}\) instead of dividing by \(\gamma^t\) is no better: \(0.9^{-t}\) overflows to
+    infinity from <code>t</code> = 843.
+  </li>
+  <li>
+    <strong>Amplified rounding.</strong> The forward variant, \(G_t = \gamma^{-t} (C_{T-1} -
+    C_{t-1})\) with prefix sums \(C\), subtracts two nearly equal numbers and then multiplies their
+    rounding error by \(\gamma^{-t}\). In float32 with \(\gamma = 0.99\), the error is 0.004 at
+    <code>t</code> = 500, 0.4 at <code>t</code> = 1,000 and 16 at <code>t</code> = 1,500, for
+    returns of size ~6. The recurrence does the opposite: an error made at step \(t + k\) is
+    multiplied by \(\gamma^k \le 1\) by the time it reaches step <code>t</code>, so errors shrink.
+  </li>
+  <li>
+    <strong>Episode boundaries.</strong> A cumulative sum runs straight through them. Fixing that
+    needs the index of each step's episode end (a reversed <code>cummin</code>), a
+    <code>gather</code> of the sum at that index, and a masked bootstrap term. That is a dozen
+    passes over memory, some over 8-byte indices: 6.1 ms, no faster than the loop of step 1, and
+    still subject to the underflow above.
+  </li>
+</ul>
+<p>The functional tests include \(\gamma = 0\) and a 4,096-step rollout with \(\gamma = 0.8\) for this reason.</p>
+
+<h3>3. Fewer sequential steps: a chunked scan (PyTorch)</h3>
+<p>
+  The way out within PyTorch is to shorten the loop, not to remove it. Each step is the affine map
+  \(G \mapsto r_t + \gamma (1 - d_t) G\), and a chunk of consecutive steps composes into one affine
+  map, \(G_{\text{start}} = \text{first} + \text{decay} \cdot G_{\text{after}}\).
+  <code>solution.pytorch.py</code> cuts the rollout into \(C\) chunks of \(K \approx \sqrt{T/2}\)
+  steps and runs three passes:
+</p>
+<ol>
+  <li>all chunks at once, \(K\) steps: each chunk's return at its first step with a zero carry
+    (<code>first</code>), and the product of its discounts (<code>decay</code>, one
+    <code>prod</code>);</li>
+  <li>sequentially, \(C\) steps on vectors of <code>N</code>: the true return right after each
+    chunk, the carry its rescan starts from;</li>
+  <li>all chunks at once, \(K\) steps again: rescan every chunk from its true carry, writing the
+    output.</li>
+</ol>
+<p>
+  That is about 130 launches instead of 2,048, each over a whole <code>[C, N]</code> slice rather
+  than one row: 0.74 ms, 37&times; the reference. This "reduce, scan the aggregates, rescan"
+  pattern is the same one GPU libraries use to parallelize any scan. It costs extra passes over
+  memory (it reads the rewards and discounts twice), which is why a hand-written kernel still wins.
+</p>
+
+<h3>4. Your first CUDA kernel: the loop inside the kernel</h3>
+<p>
+  <code>solution.cu</code> launches a single kernel and runs the time loop inside it. The launch
+  <code>&lt;&lt;&lt;blocks, 64&gt;&gt;&gt;</code> starts one thread per environment; thread
+  <code>n = blockIdx.x * blockDim.x + threadIdx.x</code> returns early if <code>n &ge; N</code>
+  (the last block runs past the last environment when <code>N</code> is not a multiple of 64),
+  reads \(G_T\), and walks its rollout backwards, reading and writing element
+  <code>t * N + n</code>. \(G\) stays in a register from the first step to the last, so nothing
+  but the inputs and the output ever touches global memory. The 32 threads of a warp have
+  consecutive <code>n</code>, and because the layout is time-major they touch contiguous
+  addresses: each step is one <em>coalesced</em> 128-byte access for the rewards and one 32-byte
+  access for the flags.
+  The index is computed in <code>size_t</code>: under these constraints <code>t * N</code> stays
+  below 2<sup>29</sup>, but it overflows a 32-bit <code>int</code> as soon as a buffer passes
+  2<sup>31</sup> elements.
+</p>
+<p>
+  The difficulty is latency, not bandwidth. 8,192 threads are about 2 warps per SM, far too few
+  for the GPU to hide DRAM latency (~0.5 &micro;s) by switching between warps. By Little's law,
+  sustaining ~1,000 GB/s with that latency needs ~500 KB of loads <em>in flight</em> (bandwidth
+  &times; latency). Only the multiply-adds form a dependent chain: the loads of step
+  <code>t</code> do not depend on the carry. Each thread therefore loads the rewards and flags of
+  the next 16 steps into register arrays first, then runs their 16 dependent multiply-adds (a
+  plain loop finishes the first <code>T</code> mod 16 steps). All 32 loads are in flight
+  together, 8,192 threads &times; 16 steps &times; 5 bytes = 655 KB in total. Prefetching 4, 8
+  and 16 steps measured 0.21, 0.19 and 0.15 ms. <code>#pragma unroll 16</code> alone gave
+  0.34 ms: the generated machine code (<code>cuobjdump -sass</code>) still interleaves each load
+  with the previous steps' stores, so only a few loads overlap. (<code>__restrict__</code>, the
+  promise that the pointers do not alias, is what allows the compiler to move a load above an
+  earlier store at all; even with it, nvcc does not move them far.)
+</p>
+
+<h3>5. Parallel over time: an associative scan (JAX)</h3>
+<p>
+  The affine maps of step 3 compose associatively, so <code>jax.lax.associative_scan</code> can
+  compute every suffix composition in \(O(\log T)\) parallel rounds, with no loop over time at all
+  (<code>solution.jax.py</code>). JAX's scan is work-efficient: an up-sweep combines neighboring
+  rows and halves the array at every level, then a down-sweep fills in the rows it skipped. But
+  every level is a separate pass with strided slices, its own intermediate arrays and an
+  interleave, so together they move several times the data of one sequential pass: 0.44 ms, about
+  60&times; the reference but 3&times; slower than the single-pass CUDA kernel. Its strength is a
+  different regime: when <code>N</code> is small and <code>T</code> is large, one thread per
+  environment leaves the GPU almost empty, and splitting time is the only parallelism left. The
+  hard challenge <em>Long-Horizon GAE</em> is built around that case. The sequential idiom,
+  <code>jax.lax.scan</code>, runs one small step per iteration of an XLA loop, and is launch-bound
+  like step 1: 10.4 ms.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test (<code>T</code> = 2,048, <code>N</code> = 8,192),
+  measured on an RTX 4090 that other jobs share, so typical values over several runs. When another
+  process uses the GPU at the same time, the kernels can be several times slower.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 loop, 4 ops per step)</td><td>27 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: one fused op per step (step 1, not in <code>solution/</code>)</td><td>7.6 ms</td><td>3.6&times;</td></tr>
+    <tr><td>PyTorch: chunked scan, ~130 launches</td><td>0.74 ms</td><td>37&times;</td></tr>
+    <tr><td>JAX: associative scan</td><td>0.44 ms</td><td>62&times;</td></tr>
+    <tr><td>CUDA: one thread per environment, 16-step prefetch</td><td>0.16 ms</td><td>175&times;</td></tr>
+    <tr><td>Bandwidth floor (151 MB at ~1,000 GB/s)</td><td>0.15 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Off-by-one on <code>dones</code>.</strong> Here <code>dones[t]</code> belongs to step
+    <code>t</code> and cuts the carry from <code>t + 1</code> into <code>t</code>. CleanRL stores
+    "the observation at <code>t</code> starts a new episode" and masks with
+    <code>dones[t + 1]</code>. Mixing the two conventions leaks returns across episodes and
+    bootstraps episodes that already ended. A functional test with episodes ending exactly at the
+    last step, next to bootstrap values of &plusmn;100, catches it.
+  </li>
+  <li>
+    <strong>The mask multiplies the carry, not the step.</strong>
+    \((1 - d_t)(r_t + \gamma G_{t+1})\) throws away the reward of the terminal step, which in many
+    tasks is the only reward there is.
+  </li>
+  <li>
+    <strong>The bootstrap is discounted and conditional.</strong> The last step is
+    \(r_{T-1} + \gamma (1 - d_{T-1}) G_T\): the bootstrap value is multiplied by \(\gamma\), and
+    ignored when the last step ended the episode.
+  </li>
+  <li>
+    <strong>Terminations are not truncations.</strong> This challenge treats every
+    <code>done</code> as a true end. When an episode is cut by a time limit, the correct target
+    bootstraps from the value of the final observation instead (Pardo et al., 2018). Treating
+    truncations as terminations is a common, silent source of bias.
+  </li>
+  <li>
+    <strong>The closed form.</strong> It fails for \(\gamma = 0\), for long rollouts, and at every
+    episode boundary (step 2). Scan with the recurrence.
+  </li>
+  <li>
+    <strong>Too few threads.</strong> One thread per environment gives only 8,192 threads here. A
+    kernel that loads one step at a time waits on DRAM latency at every step (0.6&ndash;1.5 ms).
+    Keep many steps' loads in flight, as <code>solution.cu</code> does by loading 16 steps into
+    registers before it uses any of them (step 4).
+  </li>
+  <li>
+    <strong>Hidden CPU costs in PyTorch.</strong> Once launches are few, small host-side costs
+    show. Each tensor view costs ~0.3 &micro;s to create: calling <code>unbind(0)</code> on all
+    2,048 rows of three tensors, as an early version of the chunked solution did, took 2 ms, more
+    than all its GPU work. Only build the views a loop actually uses.
+  </li>
+</ul>

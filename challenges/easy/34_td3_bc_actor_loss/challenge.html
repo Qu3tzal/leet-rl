@@ -1,0 +1,115 @@
+<p>
+  Compute the actor loss of TD3+BC and its gradient with respect to the policy's actions. TD3+BC is
+  an offline RL method: it learns from a fixed dataset, with no further interaction with the
+  environment. It is TD3 (DDPG's deterministic policy gradient with twin critics, delayed policy
+  updates and target policy smoothing) with one change to the actor: a behavior-cloning term pulls
+  the policy's actions toward the dataset's, so the policy cannot exploit the critic's errors on
+  actions the data never tried. Where AWR and AWAC turn the actor into weighted imitation and IQL
+  and CQL change how the critic is learned, TD3+BC keeps an off-the-shelf actor-critic and only adds
+  this regularizer, hence "minimalist". Every second training step, after the critics' update, the
+  minibatch's states go through the actor, its actions \(\pi(s)\) through the first critic
+  \(Q_1\), and this loss is backpropagated: the gradient you compute,
+  \(\partial\,\text{loss} / \partial \pi(s)\), is what then flows into the actor network.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(q_pi, dq_da, pi_actions, data_actions, loss, grad_actions, alpha, B, D)</code> with the signature unchanged</li>
+  <li>Write the scalar loss into <code>loss</code> (shape <code>[1]</code>) and its gradient with respect to <code>pi_actions</code> into <code>grad_actions</code> (shape <code>[B, D]</code>)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The minibatch holds <code>B</code> transitions with <code>D</code>-dimensional actions, stored
+  row-major: element <code>[b, d]</code> is action dimension <code>d</code> of transition
+  <code>b</code>. For each transition, <code>q_pi[b]</code> \(= Q_1(s_b, \pi(s_b))\) is the first
+  critic's value of the policy's action, <code>dq_da[b, :]</code> \(= \nabla_a Q_1(s_b, a)\) at
+  \(a = \pi(s_b)\) is its gradient with respect to the action (from the critic's backward pass),
+  <code>pi_actions[b, :]</code> \(= \pi(s_b)\) and <code>data_actions[b, :]</code> \(= a_b\) is the
+  action stored in the dataset. Writing \(q_b\), \(g_{bd}\), \(\pi_{bd}\) and \(a_{bd}\) for them:
+</p>
+
+\[
+\lambda = \frac{\alpha}{\frac{1}{B} \sum_{b} |q_b|}
+\]
+
+\[
+\text{loss} = -\lambda \, \frac{1}{B} \sum_{b} q_b \; + \; \frac{1}{B D} \sum_{b, d} \left(\pi_{bd} - a_{bd}\right)^2
+\]
+
+\[
+\text{grad_actions}_{bd} = \frac{\partial\,\text{loss}}{\partial \pi_{bd}}
+= -\frac{\lambda}{B} \, g_{bd} + \frac{2}{B D} \left(\pi_{bd} - a_{bd}\right)
+\]
+
+<ul>
+  <li>
+    \(\lambda\) is a <strong>constant</strong>: like the official implementation
+    (<code>alpha / Q.abs().mean().detach()</code>), no gradient flows through the normalizer. It
+    rescales the Q term so that its size does not depend on the scale of the rewards. No epsilon is
+    added to the denominator; the constraints guarantee it is positive.
+  </li>
+  <li>
+    The behavior-cloning term is <code>F.mse_loss(pi, action)</code>: a mean over all
+    \(B \times D\) elements, not a per-transition squared norm averaged over \(B\).
+  </li>
+  <li>
+    <code>q_pi</code> enters the gradient only through \(\lambda\); the Q term's dependence on the
+    actions is carried by <code>dq_da</code>.
+  </li>
+  <li>
+    The paper (its Equation 5) writes the normalizer as the mean of \(|Q(s_i, a_i)|\) over the
+    dataset's state-action pairs, estimated on each minibatch. The official code computes it from
+    the same values \(Q_1(s, \pi(s))\) as the Q term instead, and so does this challenge.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>D</code> = 2, <code>alpha</code> = 2.5 and
+  <code>q_pi</code> = [4, -2, 8, 6]:
+</p>
+
+\[
+\text{dq_da} = \begin{bmatrix} 1.5 & -2 \\ 0.5 & 0 \\ 0 & 4 \\ -1 & 2 \end{bmatrix}, \quad
+\text{pi_actions} = \begin{bmatrix} 0.5 & -0.25 \\ 0 & 1 \\ -0.75 & 0.5 \\ 0.25 & 0 \end{bmatrix}, \quad
+\text{data_actions} = \begin{bmatrix} 0 & 0.25 \\ 0 & 0 \\ 0.25 & 0.5 \\ -0.25 & 0 \end{bmatrix}
+\]
+
+<pre>
+loss = [-1.65625]
+</pre>
+
+\[
+\text{grad_actions} = \begin{bmatrix} -0.0625 & 0.125 \\ -0.0625 & 0.25 \\ -0.25 & -0.5 \\ 0.25 & -0.25 \end{bmatrix}
+\]
+
+<p>
+  The mean \(|Q|\) is 20 / 4 = 5, so \(\lambda\) = 2.5 / 5 = 0.5 and the Q term is
+  \(-0.5 \cdot 16 / 4 = -2\). The squared differences sum to 2.75 over 8 elements, a BC term of
+  0.34375. In the gradient, \(-\lambda / B = -0.125\) multiplies <code>dq_da</code> and
+  \(2 / (B D) = 0.25\) multiplies \(\pi - a\): for element [0, 0],
+  \(-0.125 \cdot 1.5 + 0.25 \cdot 0.5 = -0.0625\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 1,048,576 and 1 &le; <code>D</code> &le; 32</li>
+  <li>0 &le; <code>alpha</code> &le; 10</li>
+  <li>\(|q_b| \le 10^4\) and \(\frac{1}{B} \sum_b |q_b| \ge 10^{-6}\), so \(\lambda\) is finite</li>
+  <li>
+    <code>pi_actions</code> and <code>data_actions</code> lie in [-1, 1] (tanh-squashed or clipped
+    actions); \(|g_{bd}| \le 10^3\)
+  </li>
+  <li>All tensors are float32 and contiguous</li>
+  <li>Performance is measured with <code>B</code> = 1,048,576, <code>D</code> = 8, <code>alpha</code> = 2.5</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/2106.06860">A Minimalist Approach to Offline Reinforcement Learning, Fujimoto and Gu (2021)</a></li>
+  <li><a href="https://arxiv.org/abs/1802.09477">Addressing Function Approximation Error in Actor-Critic Methods (TD3), Fujimoto et al. (2018)</a></li>
+  <li><a href="https://github.com/sfujim/TD3_BC">The official TD3+BC implementation</a> (the actor loss is in <code>TD3_BC.py</code>)</li>
+  <li><a href="https://github.com/tinkoff-ai/CORL">CORL</a>, single-file offline RL implementations including TD3+BC</li>
+</ul>

@@ -1,0 +1,198 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: find the biggest tensor</summary>
+  <p>
+    Count the bytes of every intermediate in the reference. The generated first-layer weights
+    \(w_1\) are \([B, A \cdot E]\): 128 MB for the performance test, twice the size of the states
+    they are computed from. How many times is that tensor written and read, and how many times is
+    it actually needed?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: four hypernetworks, one input</summary>
+  <p>
+    \(W_{w_1}\), \(W_{b_1}\), \(W_{w_f}\) and \(W_{v_1}\) are all applied to the same states.
+    Concatenated, they form a single \([S, A E + 3E]\) layer, and the whole mixer becomes one
+    matrix product followed by cheap per-sample arithmetic on its \(A E + 3E\) outputs.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: make the mixer the matmul's epilogue</summary>
+  <p>
+    A matrix-multiply kernel produces its output tile by tile in registers. Compute the
+    \([\text{samples} \times E]\) tile of agent \(a\)'s generated weights, add
+    \(q_a \cdot |\text{tile} + c|\) into a running pre-activation, and move on to agent \(a + 1\).
+    The tile is never stored. After the last agent, three more tiles give \(b_1\), \(w_f\) and
+    \(V\), and only \(q_{tot}\) is written.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: then count FLOPs, in float32</summary>
+  <p>
+    Once nothing is materialized, the problem is a float32 GEMM of 11.8 GFLOP, and it is
+    compute-bound. TF32 tensor cores are tempting, but TF32 keeps only 10 mantissa bits, which
+    is not accurate enough for this tolerance.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is pymarl's mixer, one PyTorch operation at a time: 19 kernels and about
+  1.55 ms on the performance test (\(B\) = 131,072, \(A\) = 8, \(S\) = 128, \(E\) = 32).
+  A profile shows where the time goes:
+</p>
+<ul>
+  <li>
+    <strong>Four matrix products read the states four times.</strong> The three \(N = E = 32\)
+    heads (\(b_1\), \(w_f\), \(V\)) are thin products that cuBLAS runs poorly: about 0.19 ms
+    each (6 TFLOP/s), three times as long as it takes to read their 64 MB input.
+  </li>
+  <li>
+    <strong>\(w_1\) is materialized.</strong> Its <code>addmm</code> writes 128 MB, and with a
+    broadcast bias it takes 0.60 ms, 2.5&times; a plain product of the same shape. Then
+    <code>abs</code> reads and writes it again (256 MB, 0.29 ms), and the per-sample
+    \([1, A] \times [A, E]\) <code>bmm</code> runs as a batched matrix-vector kernel that reads
+    it once more. That is half a gigabyte of traffic for a tensor that is used once.
+  </li>
+  <li>
+    <strong>The tail is a string of small kernels</strong> (the bias add, elu, abs, relu, two
+    more matrix-vector products) on \([B, E]\) tensors. Each one is a pass over 16 MB.
+  </li>
+</ul>
+<p>
+  The floor is set by arithmetic, not memory. The only unavoidable traffic is the states,
+  the agent Q-values, \(q_{tot}\) and 180 KB of weights: 68.7 MB, or 0.07 ms at ~1,000 GB/s.
+  The matrix product is \(2 B S (A E + 3E) = 2 \times 131{,}072 \times 128 \times 352 =
+  11.8\) GFLOP: <strong>0.143 ms</strong> at the RTX 4090's peak of 82.6 TFLOP/s of float32
+  FMA. That peak is not reached in practice. cuBLAS's own float32 GEMM tops out at about
+  57 TFLOP/s on large square products on this card, which puts a practical floor near
+  0.21 ms. So the reference is only about 7&times; the practical floor. Fusion removes all of
+  the reference's wasted traffic, but the 11.8 GFLOP of float32 arithmetic remains, and that
+  caps the speedup at about 7&times;, not the 100&times; of a launch-bound problem.
+</p>
+
+<h2>Approach</h2>
+<h3>1. One matrix product and a compiled epilogue (PyTorch, JAX)</h3>
+<p>
+  <code>solution.pytorch.py</code> concatenates the four weight matrices into one \([S, 352]\)
+  matrix (180 KB, negligible to copy), so the states are multiplied once. It writes the rest
+  of the mixer as plain tensor code under <code>torch.compile</code>. Inductor keeps cuBLAS for
+  the product (a 128 &times; 128 SGEMM, 0.31 ms), moves the bias add into its epilogue
+  kernels, and fuses abs, the mixing over agents, elu, both heads and the sum over \(E\) into
+  two kernels. Writing the per-sample mixing as <code>(q[:, :, None] * w1).sum(1)</code> instead
+  of <code>bmm</code> is what makes it fusable. Six kernels instead of 19, 2.6&times; the
+  reference. It still writes the \([B, 352]\) product (184 MB) and reads it back, which costs
+  about 0.2 ms.
+</p>
+<p>
+  <code>solution.jax.py</code> writes the mixer for one sample, as in the paper, and
+  <code>vmap</code>s it over the batch. The batching rules turn the per-sample matrix-vector
+  products into a GEMM and a batched contraction, and XLA fuses the rest. It lands in the same
+  place as Inductor, for the same reason.
+</p>
+
+<h3>2. A fused SGEMM with the mixer in its registers (CUDA)</h3>
+<p>
+  <code>solution.cu</code> removes that round trip: the \([B, 352]\) product is never stored.
+  Each block owns 64 samples and computes their rows of that product, one pass of 128 columns
+  at a time. When a pass of agent columns is complete, each generated weight tile is folded
+  into the mixer at once: \(q_a \cdot |\text{tile} + c|\) is added into a pre-activation held in
+  registers, and the accumulators are reset for the next pass. After the agent passes, the
+  columns of \(b_1\), \(w_f\) and \(V\)'s hidden layer finish the network, and the block writes
+  64 floats. DRAM sees only the inputs and \(q_{tot}\).
+</p>
+<p>
+  The product itself is structured like a classic shared-memory SGEMM, with 128 threads per
+  block and an 8 &times; 8 accumulator tile per thread.
+  Every four state features, a thread loads one <code>float4</code> per row and two per feature
+  of weights, and does 64 FMAs per four shared-memory loads. The epilogue stays local because
+  of the column order. A block's 128 columns are laid out as (embedding unit, slot), and each
+  thread owns two embedding units and all four slots. In the agent passes the slots are four
+  agents, so the sum \(\sum_a q_a |w_1|\) happens inside the thread. In the last pass the slots
+  hold \(b_1\), \(w_f\) and \(V\) for the same units, so elu, the product with \(w_f\) and the
+  \(V\) term are also local. Threads only meet at the end, in a 16-lane shuffle that sums each
+  row over \(E\). For \(A = 8\) that is three passes. The states are re-read from L2 once per
+  pass, 192 MB of L2 traffic, which is cheap.
+</p>
+<p>
+  Two supporting pieces matter. First, a tiny kernel packs the weights into this tile order,
+  zero-padded, before the main kernel runs. Weight tiles then move with aligned 16-byte
+  <code>cp.async</code> copies and no index arithmetic. Second, the (pass, feature-chunk) tiles
+  are double-buffered, so the next tile loads while the current one is multiplied. Including
+  the launch and the packing kernel, the result sustains about 37 TFLOP/s of useful work and
+  runs at 4.8&times; the reference. That is the rate cuBLAS reaches on the bare
+  \([131{,}072, 128] \times [128, 352]\) product, which also writes a 184 MB output that the
+  mixer would then read back. The remaining gap to the practical floor is the 1/12 of padded
+  FLOPs (see the pitfalls) and the pipeline's waits.
+</p>
+<p>
+  What did not work, for the record: 4 &times; 4 thread tiles (0.47 ms, limited by
+  shared-memory instructions); reading weights straight from global memory in the inner loop
+  (1.4 ms, latency-bound); and allocating the packed weights with <code>cudaMallocAsync</code>
+  on every call (0.95 ms). The default memory pool returns memory to the driver at every
+  synchronization, so every call paid for a real allocation. The scratch buffer is now
+  allocated once and reused.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, measured on an RTX 4090:</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (19 kernels, \(w_1\) materialized)</td><td>1.55 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: one GEMM + <code>torch.compile</code> epilogue (6 kernels)</td><td>0.59 ms</td><td>2.6&times;</td></tr>
+    <tr><td>JAX: <code>vmap</code> of the per-sample mixer</td><td>0.64&ndash;0.69 ms</td><td>2.3&times;</td></tr>
+    <tr><td>CUDA: fused SGEMM, 8 &times; 8 thread tiles, mixer in registers</td><td>0.32 ms</td><td>4.8&times;</td></tr>
+    <tr><td>Practical floor (11.8 GFLOP at cuBLAS's best, ~57 TFLOP/s)</td><td>0.21 ms</td><td>7.4&times;</td></tr>
+    <tr><td>Peak floor (11.8 GFLOP at 82.6 TFLOP/s)</td><td>0.143 ms</td><td>10.8&times;</td></tr>
+  </tbody>
+</table>
+<p>
+  The times are wall-clock, launch included. The GPU is shared with other work, so they vary
+  by about 10% between runs.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The layout of \(w_1\).</strong> Column \(aE + e\) is agent \(a\), unit \(e\)
+    (pymarl's <code>view(-1, A, E)</code>). Reading it as \([E, A]\) gives plausible numbers
+    that are simply wrong; the one-hot test (each sample sees one agent) catches it.
+  </li>
+  <li>
+    <strong><code>abs</code> after the bias.</strong> \(|sW + c|\), not \(|sW| + c\): the second
+    can be negative and breaks monotonicity. The all-zero-states test isolates the biases.
+  </li>
+  <li>
+    <strong>elu, not relu.</strong> The hidden layer's negative branch is \(e^x - 1\), and
+    pre-activations are often negative (negative Q-values, negative \(b_1\)). The
+    negative-Q-values test catches relu. Keep \(b_1\) <em>inside</em> the activation.
+  </li>
+  <li>
+    <strong>Every head has its own nonlinearity:</strong> abs for \(w_1\) and \(w_f\), nothing
+    for \(b_1\), relu and a bias for \(V\). \(V\) has no abs: it is a state-dependent bias, and
+    it does not need to be monotonic.
+  </li>
+  <li>
+    <strong>Weight storage.</strong> The weights are <code>[in, out]</code>, the transpose of
+    <code>nn.Linear.weight</code>. With \(S = E\) and \(A = 1\) every matrix is square, so a
+    transposed read is not caught by a shape error; a test catches it instead.
+  </li>
+  <li>
+    <strong>TF32.</strong> Tensor-core TF32 is fast and wrong here, by up to 0.4 on the
+    performance test, and 13 of the 16 functional tests reject it. On your own machine,
+    PyTorch's float32 matmuls are true float32 unless you call
+    <code>torch.set_float32_matmul_precision("high")</code>, but JAX's default precision uses
+    TF32 on Ampere and newer GPUs. This site disables TF32 for both. In CUDA, TF32 only comes
+    from tensor-core instructions you write yourself; the <code>fmaf</code> loop of
+    <code>solution.cu</code> is true float32.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> <code>addmm</code> with a broadcast bias is about 2.5&times;
+    slower than the plain product here. <code>bmm</code> on \([1, A] \times [A, E]\) matrices is
+    a memory-bound matrix-vector kernel. Thread tiles that are too small are limited by
+    shared-memory instructions (the CUDA kernel took 0.47 ms with 4 &times; 4 tiles). And on a
+    compute-bound kernel, every padded column costs time: the last CUDA pass holds 3 useful heads
+    in 4 slots, which wastes 1/12 of the FLOPs for \(A = 8\).
+  </li>
+</ul>

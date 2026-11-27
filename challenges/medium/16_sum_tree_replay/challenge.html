@@ -1,0 +1,107 @@
+<p>
+  Update and sample a sum-tree, the data structure behind Prioritized Experience Replay (PER).
+  Instead of replaying stored transitions uniformly, PER replays transition \(j\) with probability
+  \(p_j / \sum_k p_k\), where its priority \(p_j\) grows with its last TD error, so the learner
+  revisits what it predicts worst. Each learner step therefore does two things to a buffer of up to
+  millions of transitions: it rewrites the priorities of the transitions it just trained on (and
+  gives new ones a priority), then it draws the next minibatch in proportion to priority. A
+  sum-tree does both in \(O(\log C)\) per transition. Distributed agents such as Ape-X and R2D2
+  share one buffer between many actors and the learner, so updates and samples arrive in large
+  batches, which is what you implement here: apply a batch of priority updates, then sample a batch
+  of slots.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(tree, update_indices, new_priorities, targets, indices, C, U, B)</code> with the signature unchanged</li>
+  <li>Update <code>tree</code> in place: afterwards it must be the sum-tree of the updated priorities, with every internal node (the root included) consistent and <code>tree[0]</code> still 0</li>
+  <li>Write the sampled slot for each target into <code>indices</code>, of shape <code>[B]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <strong>Layout.</strong> The buffer has <code>C</code> slots, <code>C</code> a power of two.
+  <code>tree</code> has <code>2C</code> entries in heap order: slot \(j\)'s priority \(p_j\) is the
+  leaf <code>tree[C + j]</code>; every internal node \(1 \le i \lt C\) holds
+  <code>tree[i] = tree[2i] + tree[2i + 1]</code>, so the root <code>tree[1]</code> is the total
+  priority; <code>tree[0]</code> is unused and 0. With <code>C</code> = 1 the root is the only leaf:
+  <code>tree = [0, p_0]</code>.
+</p>
+<p>
+  <strong>Updates</strong> come first. For each \(k \lt U\), slot <code>update_indices[k]</code>
+  gets priority <code>new_priorities[k]</code>. The slots are distinct, so the order of the updates
+  does not matter.
+</p>
+<p>
+  <strong>Sampling</strong> uses the tree after all updates. Let \(\text{total}\) be the updated root.
+  Each target \(t\) is an integer in \([0, \text{total})\) and is mapped to a slot by descending from
+  the root:
+</p>
+<pre>
+i, r = 1, t
+while i &lt; C:
+    if r &lt; tree[2i]:  i = 2i                       # strictly less: go left
+    else:             r = r - tree[2i];  i = 2i + 1  # go right
+indices[b] = i - C
+</pre>
+<p>
+  Equivalently, with inclusive prefix sums \(S_j = p_0 + \dots + p_j\) of the updated priorities
+  (and \(S_{-1} = 0\)), the answer is the <em>smallest</em> slot \(j\) with \(S_j \gt t\). Slot
+  \(j\) owns the \(p_j\) integer targets \([S_{j-1}, S_j)\), so a uniformly random target picks it with probability
+  \(p_j / \text{total}\). A target exactly equal to \(S_j\) belongs to the next slot with a positive
+  priority. Zero priorities are allowed (slots never written yet, or priorities rounded to 0): such
+  a slot owns no target and is never sampled.
+</p>
+<p>
+  <strong>Why integers.</strong> Real PER uses float priorities \((|\delta| + \epsilon)^\alpha\) and
+  targets \(u \cdot \text{total}\) with \(u \sim U[0, 1)\). Float sums depend on the order of the
+  additions, so two correct implementations can send a target near a boundary to different slots.
+  Quantizing priorities to integers makes every node an exact sum and every answer unique; all
+  totals stay below \(2^{31}\), so <code>int32</code> is exact throughout.
+</p>
+
+<h2>Example</h2>
+<p>
+  <code>C</code> = 8 slots holding 6 transitions (slots 6 and 7 never written), leaves
+  [3, 1, 4, 1, 5, 9, 0, 0]:
+</p>
+<pre>
+tree           = [0, 23, 9, 14, 4, 5, 14, 0, 3, 1, 4, 1, 5, 9, 0, 0]
+update_indices = [1, 6, 0]
+new_priorities = [0, 7, 2]
+targets        = [0, 2, 6, 11, 21, 27]
+</pre>
+<p>
+  Slots 0 and 1 (siblings) are re-prioritized, slot 1 down to 0, and a new transition is written to
+  slot 6. The leaves become [2, 0, 4, 1, 5, 9, 7, 0], with prefix sums
+  \(S\) = [2, 2, 6, 7, 12, 21, 28, 28], and the outputs are:
+</p>
+<pre>
+tree    = [0, 28, 7, 21, 2, 5, 14, 7, 2, 0, 4, 1, 5, 9, 7, 0]
+indices = [0, 2, 3, 4, 6, 6]
+</pre>
+<p>
+  Target 2 equals \(S_0 = S_1\): it skips slot 0 and the zero-priority slot 1 and lands on slot 2.
+  Along the descent: \(2 \lt\) <code>tree[2]</code> = 7, go left; \(2 \ge\)
+  <code>tree[4]</code> = 2, go right with \(r = 0\); \(0 \lt\) <code>tree[10]</code> = 4, go left
+  to leaf 10, slot 2. Target 27 is the last unit of slot 6; slot 7 (priority 0) is never sampled.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>C</code> &le; 1,048,576, and <code>C</code> is a power of two</li>
+  <li>0 &le; <code>U</code> &le; <code>C</code>; <code>update_indices</code> are distinct slots in [0, <code>C</code>)</li>
+  <li>1 &le; <code>B</code> &le; 1,048,576; <code>targets</code> lie in [0, total) for the updated root, and need not be sorted or distinct</li>
+  <li>Every priority (the input leaves and <code>new_priorities</code>) is an integer in [0, 1,000], and the updated total is at least 1 (so it is at most 1,048,576,000 &lt; 2<sup>31</sup>)</li>
+  <li>The input <code>tree</code> is a consistent sum-tree; all tensors are <code>int32</code></li>
+  <li>Performance is measured with <code>C</code> = 1,048,576, <code>U</code> = 65,536 (8,192 of them new transitions at consecutive slots) and <code>B</code> = 262,144 stratified targets (one per equal segment of [0, total), as PER draws them)</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1511.05952">Prioritized Experience Replay, Schaul et al. (2016)</a>: proportional prioritization with a sum-tree and stratified sampling (Appendix B)</li>
+  <li><a href="https://arxiv.org/abs/1803.00933">Distributed Prioritized Experience Replay (Ape-X), Horgan et al. (2018)</a></li>
+  <li><a href="https://github.com/openai/baselines/blob/master/baselines/common/segment_tree.py">OpenAI Baselines, <code>segment_tree.py</code></a>: the same heap layout and descent (<code>find_prefixsum_idx</code>)</li>
+  <li><a href="https://github.com/google/dopamine/blob/master/dopamine/replay_memory/sum_tree.py">Dopamine, <code>sum_tree.py</code></a>: a level-by-level sum-tree</li>
+</ul>

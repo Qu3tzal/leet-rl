@@ -1,0 +1,118 @@
+<p>
+  Select, for a batch of search-tree nodes, the child that Monte Carlo tree search descends into
+  next. AlphaZero and MuZero grow their search tree by repeatedly walking from the root down to a
+  leaf, and at every node on the way they pick the child with the highest <em>PUCT</em> score: the
+  child's mean value \(Q\) plus an exploration bonus for children that the policy network likes
+  (high prior \(P\)) but the search has rarely tried (low visit count \(N\)). Batched MCTS, as in
+  DeepMind's mctx, runs many searches in lockstep, so every step of the descent evaluates this rule
+  for <code>B</code> nodes at once, thousands of times per move: it is the inner loop of the search
+  itself. Element <code>[b, a]</code> of every matrix describes child (action) <code>a</code> of
+  node <code>b</code>.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(visit_counts, value_sums, priors, legal, fpu_values, actions, c_puct, B, A)</code> with the signature unchanged</li>
+  <li>Write the selected action of node <code>b</code> into <code>actions[b]</code> (shape <code>[B]</code>, int32)</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  For node <code>b</code>, write \(N_a\) = <code>visit_counts[b, a]</code>, \(W_a\) =
+  <code>value_sums[b, a]</code> (the sum of the values backed up through child \(a\)), \(P_a\) =
+  <code>priors[b, a]</code> and \(F\) = <code>fpu_values[b]</code>, the <em>first-play urgency</em>
+  value used as the \(Q\) of children that have never been visited (\(N_a = 0\); a visited child
+  can have \(W_a = 0\), for example when all its playouts were draws, and its \(Q_a\) is then 0).
+  Then
+</p>
+
+\[
+N_{\text{parent}} = \sum_{a'=0}^{A-1} N_{a'}, \qquad
+Q_a = \begin{cases} W_a / N_a & N_a \gt 0 \\ F & N_a = 0 \end{cases}, \qquad
+U_a = c_{\text{puct}} \, P_a \, \frac{\sqrt{N_{\text{parent}}}}{1 + N_a}
+\]
+
+\[
+\text{actions}[b] = \operatorname*{argmax}_{a \,:\, \text{legal}[b, a] = 1} \; Q_a + U_a
+\]
+
+<ul>
+  <li>
+    <strong>Parent count.</strong> \(N_{\text{parent}}\) is the sum of the children's visit counts,
+    as in the AlphaGo Zero formula. (mctx and the AlphaZero pseudocode use the node's own visit
+    count instead, which can also count the evaluation that created the node.) So at a node whose
+    children are all unvisited, \(N_{\text{parent}} = 0\): the exploration term vanishes, every
+    legal score equals \(F\), and the tie rule below selects the lowest legal action.
+  </li>
+  <li>
+    <strong>Perspective.</strong> \(W\) and \(F\) are already from the point of view of the player
+    choosing at node <code>b</code>: higher is better, and nothing is negated.
+  </li>
+  <li>
+    <strong>Legality.</strong> An action with <code>legal[b, a] = 0</code> is never selected,
+    whatever its score. Its prior may be non-zero (the raw network policy is not renormalized over
+    legal moves), and its visit count and value sum are 0.
+  </li>
+  <li>
+    <strong>Ties.</strong> The lowest index wins. Scores need not be computed in float64: a legal
+    action is accepted if its exact score is within \(10^{-5} (1 + |s^*|)\) of the best legal
+    score \(s^*\). But when scores are equal by construction (children with identical statistics,
+    or unvisited children when \(c_{\text{puct}} N_{\text{parent}} = 0\)), the lowest index must win.
+  </li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 3, <code>A</code> = 4, <code>c_puct</code> = 1 and
+  <code>fpu_values</code> = [0, -0.2, 0.3]:
+</p>
+
+\[
+\text{visit_counts} = \begin{bmatrix} 4 & 0 & 3 & 2 \\ 1 & 2 & 0 & 1 \\ 0 & 0 & 0 & 0 \end{bmatrix}, \quad
+\text{value_sums} = \begin{bmatrix} 2 & 0 & 2.4 & -1 \\ 0.5 & -1 & 0 & 0.2 \\ 0 & 0 & 0 & 0 \end{bmatrix}
+\]
+
+\[
+\text{priors} = \begin{bmatrix} 0.4 & 0.3 & 0.2 & 0.1 \\ 0.1 & 0.1 & 0.7 & 0.1 \\ 0.1 & 0.2 & 0.6 & 0.1 \end{bmatrix}, \quad
+\text{legal} = \begin{bmatrix} 1 & 1 & 1 & 1 \\ 1 & 1 & 0 & 1 \\ 0 & 1 & 1 & 1 \end{bmatrix}
+\]
+
+<pre>
+actions = [2, 0, 1]
+</pre>
+
+<ul>
+  <li>
+    Node 0: \(N_{\text{parent}} = 9\), so \(\sqrt{N_{\text{parent}}} = 3\) and the scores are
+    [0.5 + 0.24, 0 + 0.9, 0.8 + 0.15, &minus;0.5 + 0.1] = [0.74, 0.9, 0.95, &minus;0.4]. The
+    unvisited action 1 scores \(F = 0\) plus its bonus, and loses narrowly to action 2.
+  </li>
+  <li>
+    Node 1: \(N_{\text{parent}} = 4\) and the scores are [0.6, &minus;0.4333, 1.2, 0.3]. Action 2
+    would win, but it is illegal, so the answer is action 0.
+  </li>
+  <li>
+    Node 2: nothing has been visited, so every score is \(F = 0.3\) and the lowest legal action, 1,
+    wins. The large prior of action 2 only starts to matter once \(N_{\text{parent}} \gt 0\).
+  </li>
+</ul>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 131,072, 1 &le; <code>A</code> &le; 4,672 (chess) and <code>B</code> &times; <code>A</code> &le; 33,554,432</li>
+  <li><code>visit_counts</code> is int32, &ge; 0, and every row sums to at most 1,000,000</li>
+  <li><code>value_sums</code>, <code>priors</code> and <code>fpu_values</code> are float32, with \(|W_a| \le N_a\) (backed-up values lie in [&minus;1, 1]), \(W_a = 0\) where \(N_a = 0\), priors in [0, 1] and <code>fpu_values</code> in [&minus;1, 1]</li>
+  <li><code>legal</code> is uint8 (0 or 1), every row has at least one legal action, and illegal actions have \(N_a = W_a = 0\)</li>
+  <li>0 &le; <code>c_puct</code> &le; 8</li>
+  <li>Performance is measured with <code>B</code> = 65,536, <code>A</code> = 362 (Go), <code>c_puct</code> = 1.25</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://www.nature.com/articles/nature24270">Mastering the game of Go without human knowledge (AlphaGo Zero), Silver et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1712.01815">Mastering Chess and Shogi by Self-Play with a General Reinforcement Learning Algorithm (AlphaZero), Silver et al. (2017)</a></li>
+  <li><a href="https://arxiv.org/abs/1911.08265">Mastering Atari, Go, Chess and Shogi by Planning with a Learned Model (MuZero), Schrittwieser et al. (2019)</a></li>
+  <li><a href="https://arxiv.org/abs/1902.10565">Accelerating Self-Play Learning in Go (KataGo), Wu (2019)</a></li>
+  <li><a href="https://github.com/google-deepmind/mctx">mctx</a>: batched MCTS in JAX; see <code>muzero_action_selection</code> in <code>action_selection.py</code></li>
+</ul>

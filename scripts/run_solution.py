@@ -4,9 +4,9 @@ console output and the verdict.
     .venv/bin/python scripts/run_solution.py <challenge_dir> <solution_file>
         [--mode run|functional|submit|stress] [--language L] [--rounds K]
 
-The language comes from the file name unless given: *.cu is CUDA, names containing "triton" or
-"jax" are Triton or JAX, anything else is PyTorch. Holds the GPU lock while it runs. Useful to
-check that plausible wrong solutions ("mutants") are rejected by the tests.
+The language comes from the file name unless given: *.cu is CUDA, names containing "jax" are
+JAX, anything else is PyTorch. Holds the GPU lock while it runs. Useful to check that plausible
+wrong solutions ("mutants") are rejected by the tests.
 
 Modes: run (the example test), functional (example and functional tests, no timing: the default,
 and it shares the GPU), submit (everything, timed, exclusive GPU), stress (--rounds extra seeds).
@@ -27,11 +27,11 @@ def main():
     parser.add_argument(
         "--mode", default="functional", choices=["run", "functional", "submit", "stress"]
     )
-    parser.add_argument("--language", choices=["pytorch", "triton", "cuda", "jax"])
+    parser.add_argument("--language", choices=["pytorch", "cuda", "jax"])
     parser.add_argument("--rounds", type=int, default=3, help="stress rounds")
     args = parser.parse_args()
     name = args.solution.name
-    guess = next((lang for lang in ("triton", "jax") if lang in name), "pytorch")
+    guess = "jax" if "jax" in name else "pytorch"
     lang = args.language or ("cuda" if name.endswith(".cu") else guess)
     extra = (str(args.rounds),) if args.mode == "stress" else ()
     result, console = run(

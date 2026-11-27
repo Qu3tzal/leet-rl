@@ -1,0 +1,114 @@
+<p>
+  Perform one refit step of the cross-entropy method (CEM), the planner inside model-based agents
+  such as PETS and PlaNet. At every environment step, the planner keeps a diagonal Gaussian over
+  the next <code>H</code> actions, samples <code>S</code> candidate action sequences from it and
+  scores each one with its learned dynamics model (the <em>predicted return</em>). It then keeps
+  the <code>k</code> best sequences, the <em>elites</em>, and refits the Gaussian to them. After a
+  few such iterations it executes the first action of the mean and replans at the next step
+  (model-predictive control). The refit therefore runs several times per action, for every
+  environment, on the critical path of acting. Here <code>P</code> independent planners (one per
+  environment) are refitted at once.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(samples, returns, mean, std, k, momentum, P, S, H, D)</code> with the signature unchanged</li>
+  <li><code>mean</code> and <code>std</code>, both of shape <code>[P, H, D]</code>, hold the current distribution on entry: update them in place</li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>samples[p, s, h, d]</code>, written \(x_{p,s,h,d}\) below, is action dimension
+  <code>d</code> at step <code>h</code> of candidate sequence <code>s</code> of planner
+  <code>p</code>. <code>returns[p, s]</code> is that candidate's predicted return: higher is better
+  (a planner that minimizes a cost passes its negation). For every planner <code>p</code>
+  independently:
+</p>
+<ol>
+  <li>
+    <strong>Elites.</strong> \(E_p\) is the set of the <code>k</code> candidates <code>s</code> with
+    the largest <code>returns[p, s]</code>. The returns of a planner are all distinct, so \(E_p\) is
+    unique and no tie-breaking rule is needed.
+  </li>
+  <li>
+    <strong>Elite statistics</strong>, for every step <code>h</code> and action dimension
+    <code>d</code>: the mean and the <em>population</em> standard deviation (divide by
+    <code>k</code>, not <code>k</code> &minus; 1) of the elites,
+    \[
+    \mu^e_{p,h,d} = \frac{1}{k} \sum_{s \in E_p} x_{p,s,h,d}, \qquad
+    \sigma^e_{p,h,d} = \sqrt{\frac{1}{k} \sum_{s \in E_p} \left(x_{p,s,h,d} - \mu^e_{p,h,d}\right)^2}
+    \]
+    so <code>k</code> = 1 gives \(\sigma^e = 0\).
+  </li>
+  <li>
+    <strong>Update</strong> with momentum \(m\) = <code>momentum</code>, weighting the old value:
+    \[
+    \text{mean}_{p,h,d} \leftarrow m \, \text{mean}_{p,h,d} + (1 - m) \, \mu^e_{p,h,d}, \qquad
+    \text{std}_{p,h,d} \leftarrow m \, \text{std}_{p,h,d} + (1 - m) \, \sigma^e_{p,h,d}
+    \]
+  </li>
+</ol>
+<p>
+  \(m = 0\) replaces the distribution by the elite statistics (as PlaNet does) and \(m = 1\) leaves
+  it unchanged. The standard deviation itself is smoothed, as in the iCEM authors' code; beware
+  that PETS (and mbrl-lib by default) smooth the variance instead, and TD-MPC smooths only the
+  mean. Both right-hand sides use
+  the values from before the update, and \(\sigma^e\) is measured around the elite mean
+  \(\mu^e\), not around the old or the updated mean. Every \((h, d)\) is independent: the
+  Gaussian is diagonal.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>P</code> = 2, <code>S</code> = 4, <code>H</code> = 2, <code>D</code> = 1,
+  <code>k</code> = 2 and <code>momentum</code> = 0.25. Since <code>D</code> = 1, each planner's
+  samples are shown as an <code>S</code> &times; <code>H</code> matrix (row <code>s</code> is
+  candidate <code>s</code>, column <code>h</code> is step <code>h</code>), and <code>mean</code>,
+  <code>std</code> as <code>P</code> &times; <code>H</code> matrices:
+</p>
+
+\[
+\text{samples}[0] = \begin{bmatrix} 0.5 & -1 \\ 1 & 0 \\ -0.5 & 0.5 \\ 1.5 & 1 \end{bmatrix}, \quad
+\text{samples}[1] = \begin{bmatrix} 0 & 2 \\ 1 & 1 \\ -1 & 0 \\ 2 & -1 \end{bmatrix}, \quad
+\text{returns} = \begin{bmatrix} 1 & 3 & -2 & 2 \\ -4 & -1 & -0.5 & -3 \end{bmatrix}
+\]
+
+\[
+\text{mean} = \begin{bmatrix} 0 & 0 \\ 0.5 & 0.5 \end{bmatrix}, \quad
+\text{std} = \begin{bmatrix} 1 & 1 \\ 0.5 & 1 \end{bmatrix}
+\]
+
+<p>
+  Planner 0's elites are candidates 1 and 3 (returns 3 and 2), the rows [1, 0] and [1.5, 1]:
+  \(\mu^e = [1.25, 0.5]\) and \(\sigma^e = [0.25, 0.5]\). Planner 1's returns are all negative; its
+  elites are candidates 2 and 1 (returns &minus;0.5 and &minus;1): \(\mu^e = [0, 0.5]\) and
+  \(\sigma^e = [1, 0.5]\). After the update:
+</p>
+
+\[
+\text{mean} = \begin{bmatrix} 0.9375 & 0.375 \\ 0.125 & 0.5 \end{bmatrix}, \quad
+\text{std} = \begin{bmatrix} 0.4375 & 0.625 \\ 0.875 & 0.625 \end{bmatrix}
+\]
+
+<p>
+  For instance \(\text{std}_{0,0} = 0.25 \cdot 1 + 0.75 \cdot 0.25 = 0.4375\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>P</code> &le; 1,024, 1 &le; <code>k</code> &le; <code>S</code> &le; 4,096, 1 &le; <code>H</code> &le; 64, 1 &le; <code>D</code> &le; 64, <code>H</code> &middot; <code>D</code> &le; 2,048, and <code>samples</code> holds at most 2<sup>28</sup> elements</li>
+  <li>0 &le; <code>momentum</code> &le; 1</li>
+  <li>All tensors are float32 and finite; |<code>samples</code>| and |<code>mean</code>| are at most 10, <code>std</code> &ge; 0; the returns of a planner are distinct, but can be as close as adjacent float32 values</li>
+  <li><code>mean</code> and <code>std</code> are compared with a float64 reference to an absolute and relative tolerance of 10<sup>&minus;5</sup>. Some tests are nearly converged, as in late CEM iterations: samples spread by 10<sup>&minus;3</sup> around 1.75</li>
+  <li>Performance is measured with <code>P</code> = 256, <code>S</code> = 1,024, <code>H</code> = 16, <code>D</code> = 8, <code>k</code> = 64, <code>momentum</code> = 0.1</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1805.12114">Deep Reinforcement Learning in a Handful of Trials using Probabilistic Dynamics Models (PETS), Chua et al. (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/1811.04551">Learning Latent Dynamics for Planning from Pixels (PlaNet), Hafner et al. (2019)</a></li>
+  <li><a href="https://arxiv.org/abs/2008.06389">Sample-efficient Cross-Entropy Method for Real-time Planning (iCEM), Pinneri et al. (2020)</a></li>
+  <li><a href="https://arxiv.org/abs/2203.04955">Temporal Difference Learning for Model Predictive Control (TD-MPC), Hansen et al. (2022)</a></li>
+  <li><a href="https://github.com/facebookresearch/mbrl-lib">mbrl-lib</a> (its <code>CEMOptimizer</code>, <a href="https://arxiv.org/abs/2104.10159">Pineda et al. (2021)</a>), a clean reference implementation of CEM planning</li>
+</ul>

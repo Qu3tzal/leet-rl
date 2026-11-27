@@ -1,0 +1,190 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: two reductions over the same row</summary>
+  <p>
+    Every child's score depends on the parent count, which is a sum over the whole row. So each
+    node needs a sum, then an argmax, over the same <code>A</code> children, and nodes are
+    independent of each other. Can one piece of hardware own a row from start to finish?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the bytes</summary>
+  <p>
+    A child is 4 + 4 + 4 + 1 = 13 bytes of input; the answer is 4 bytes per node. Every
+    <code>[B, A]</code> temporary that an implementation writes and reads back (the scores, \(Q\),
+    the mask...) costs as much memory traffic as an input. The score matrix is never needed, only
+    where each of its rows peaks.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one warp per node</summary>
+  <p>
+    A Go node has 362 children: 12 per lane of a warp. Each lane loads its children, the warp sums
+    the counts with shuffles, each lane scores its children and keeps its best, and a second
+    shuffle reduction over (score, index) pairs finds the winner. The tie rule has to survive that
+    reduction.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: do you need every byte?</summary>
+  <p>
+    The \(Q\) of an unvisited child is the FPU value, so its value sum is never used, and an illegal
+    child needs neither its value sum nor its prior. In a real search, most children of most nodes
+    have never been visited.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written as whole-tensor operations in float64. Converting the
+  counts, dividing, selecting the FPU value, building the exploration term and masking each
+  materialize a <code>[B, A]</code> float64 temporary of 190 MB, a dozen of them in all, so the
+  reference moves several gigabytes for a problem whose inputs are 0.3 GB.
+</p>
+<p>
+  The floor: reading every input once is \(13\) bytes per child plus 8 bytes per node (its FPU
+  value and its answer), or 309 MB for the performance test, which is <strong>0.31 ms</strong> at
+  the RTX 4090's ~1,000 GB/s. But the inputs are sparse in a way that matters: only 1.6% of the
+  children in the performance test have been visited, and memory is fetched in 32-byte sectors of 8
+  floats, so only 11% of the sectors of <code>value_sums</code> hold a value that is actually
+  used. A kernel that skips the others moves 224 MB: <strong>0.22 ms</strong>. Selection is purely
+  memory-bound (a few dozen flops per 13 bytes), so the goal is one pass over the bytes that matter.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fuse everything into one pass (PyTorch)</h3>
+<p>
+  Written eagerly in float32, the same formula still runs about a dozen kernels, each streaming a
+  <code>[B, A]</code> temporary through memory: about 2.5 GB of traffic and 2.5 ms, only two and a
+  half times faster than the reference. Wrapped in <code>torch.compile</code>, Inductor fuses the whole function,
+  both reductions included, into a single generated kernel that reads each input once and keeps
+  \(Q\), \(U\) and the scores in registers. That alone reaches the full-read floor.
+</p>
+<p>
+  One trap: with <code>dynamic=True</code>, Inductor compiles a single kernel for every shape and
+  picks its block sizes from the first shape it sees, which in Run and Submit is the 3 &times; 4
+  example. The Go-sized performance test then runs 2.5&times; slower (0.86 ms instead of 0.35 ms).
+  The solution compiles one kernel per shape instead (<code>dynamic=False</code>), and raises
+  Dynamo's recompilation limit, since the tests use 18 shapes and Dynamo falls back to eager
+  PyTorch after 8.
+</p>
+
+<h3>2. A warp per node, and skip the bytes you do not need (CUDA)</h3>
+<p>
+  The CUDA solution writes that fused kernel by hand, with one warp per node. Lane \(l\) owns
+  children \(l, l + 32, \dots\), so the lanes of a warp read consecutive addresses. The parent count
+  is a <code>__shfl_xor_sync</code> butterfly sum, and the argmax is a second butterfly over
+  (score, index) pairs in which the higher score wins and the lower index breaks ties. The score
+  matrix is never stored.
+</p>
+<p>
+  The new ingredient is <em>predicated loads</em>: a lane reads a value sum only for a legal,
+  visited child (<code>ok[k] &amp;&amp; n[k] &gt; 0 ? value_sums[i] : 0.0f</code>) and a prior only
+  for a legal one. A lane that skips its load requests no memory, and a 32-byte sector in which no
+  lane is active is never fetched. Since nearly 90% of the <code>value_sums</code> sectors are
+  unneeded, the kernel moves about 25% fewer bytes than any kernel that reads everything: on the
+  same, reused inputs it takes 0.25 ms against 0.33 ms for the compiled PyTorch kernel. A compiler
+  cannot do this for you: it does not know that \(W\) is irrelevant where \(N = 0\), because that
+  fact lives in a <code>torch.where</code> it evaluates after the load.
+</p>
+<p>
+  The loads that remain should all be in flight at once. Each lane keeps its 12 children in
+  registers, and the loop that loads them is fully unrolled, so all of a row's loads are issued
+  before the first one is used: one memory round trip for counts and legal flags, then one for the
+  predicated value sums and priors. A plain strided loop with
+  <code>#pragma unroll 4</code> issues the same loads in three dependent batches: 0.28 ms instead
+  of 0.25 ms on reused inputs. Rows longer than the 384-child register tile (chess, with 4,672
+  actions) fall back to two passes over tiles, re-reading the counts from L1/L2 in the second pass.
+</p>
+
+<h3>3. The mctx idiom (JAX)</h3>
+<p>
+  The JAX solution is the formula as mctx writes it: array operations and a masked
+  <code>jnp.argmax</code>. XLA fuses it into a reduction for the parent count (one read of
+  <code>visit_counts</code>) and a variadic (value, index) reduction for the argmax that reads
+  everything. No score matrix reaches memory, but its tuple reduction is noticeably slower than a
+  hand-written one, and it cannot skip loads.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test as <code>scripts/validate.py</code> times it, measured
+  on an RTX 4090 (typical values of several runs on a shared GPU):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, a dozen <code>[B, A]</code> temporaries)</td><td>6.4 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch eager in float32 (not a solution file; for comparison)</td><td>2.5 ms</td><td>2.5&times;</td></tr>
+    <tr><td>JAX: masked argmax, fused by XLA</td><td>0.68&ndash;0.85 ms</td><td>~8.5&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused kernel</td><td>0.35 ms</td><td>18&times;</td></tr>
+    <tr><td>CUDA: one warp per node, row in registers, predicated loads</td><td>0.29&ndash;0.31 ms</td><td>21&times;</td></tr>
+    <tr><td>Floor, reading every byte (309 MB at ~1,000 GB/s)</td><td>0.31 ms</td><td></td></tr>
+    <tr><td>Floor, skipping unneeded sectors (224 MB)</td><td>0.22 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The runner gives every timed call freshly copied inputs. The tail of that 309 MB copy is still
+  dirty in the 72 MB L2 cache and is written back during the call, which adds about 0.06 ms to
+  every implementation: on reused inputs, the CUDA kernel takes 0.25 ms (within 15% of its
+  0.22 ms floor) and the compiled PyTorch kernel 0.33 ms. Most of the speedup comes from fusion
+  alone, which removes the reference's float64 temporaries; the hand-written kernel wins the rest
+  by not reading the bytes that no score depends on.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The parent count.</strong> Here it is the sum of the children's counts. mctx uses the
+    node's own visit count, which is one more at an expanded node; others add a small constant
+    under the square root so that the priors already matter at the first visit.
+    All three are reasonable search heuristics, but they select different children whenever
+    counts are small, and at a fresh node (no visits yet) only the sum makes every score equal
+    to the FPU value. The fresh-node and small-count tests catch the other conventions.
+  </li>
+  <li>
+    <strong>\(\sqrt{0}\).</strong> Computing \(\sqrt{N}\) as <code>N * rsqrt(N)</code>, a common
+    fast-math idiom, gives \(0 \cdot \infty = \) NaN at fresh nodes. A NaN score never wins a
+    comparison, so the argmax returns whatever it was initialized with.
+  </li>
+  <li>
+    <strong>Masking.</strong> Illegal children must get a score of \(-\infty\). Multiplying the
+    score by <code>legal</code> (or filling 0) fails as soon as every legal score is negative, which
+    is common in a losing position. Zeroing only the illegal priors fails because an unvisited
+    illegal child still scores the FPU value.
+  </li>
+  <li>
+    <strong>First-play urgency.</strong> The \(Q\) of an unvisited child is <code>fpu_values[b]</code>,
+    not 0 (what <code>W / max(N, 1)</code> gives) and not one value for the whole batch. Test
+    \(N = 0\), not \(W = 0\): a child whose playouts all ended in draws has \(W = 0\), and its
+    \(Q\) is 0, not the FPU value (the drawish-positions test checks this). The FPU is
+    a real search parameter: engines use the parent's value minus a reduction (Leela Chess
+    Zero, KataGo) or simply a loss (the AlphaZero pseudocode).
+  </li>
+  <li>
+    <strong>Ties.</strong> Fresh nodes tie on every legal child, and the lowest index must win.
+    In a lane-strided argmax, use a strict <code>&gt;</code> within a lane (its children come in
+    increasing order), and compare indices on equal scores in the shuffle reduction: the butterfly
+    pairs lanes in an order unrelated to the child indices. <code>torch.argmax</code> and
+    <code>jnp.argmax</code> already return the first maximal index. Only ties that every float32
+    implementation reproduces bit for bit are enforced: \(Q = 5/5\) and \(Q = 41/41\) are both
+    exactly 1, but computed as
+    \(W \cdot (1/N)\), as XLA and approximate division may do, \(41/41\) lands one ulp below 1.
+  </li>
+  <li>
+    <strong>Perspective.</strong> In two-player games the backed-up value flips sign at every
+    level of the tree; the inputs here are already from the point of view of the player choosing
+    at the node. Negating them again is a classic MCTS bug.
+  </li>
+  <li>
+    <strong>Wide loads.</strong> A Go row of int32 counts is 1,448 bytes, which is 8-byte but not
+    16-byte aligned, so <code>int4</code>/<code>float4</code> loads of whole rows are misaligned on
+    every other row. Lane-strided scalar loads are already fully coalesced and reach bandwidth.
+  </li>
+  <li>
+    <strong>Compiling for the wrong shape.</strong> <code>torch.compile(dynamic=True)</code> tunes
+    its one kernel for the first shape it is called with (see step 1 of the approach). When one
+    compiled function serves very different shapes, compile per shape or check the kernel time on
+    the shape that matters.
+  </li>
+</ul>

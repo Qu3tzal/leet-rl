@@ -1,0 +1,124 @@
+<p>
+  Filter an offline dataset down to its best episodes and compute the behavior-cloning loss on
+  them. Plain behavior cloning (imitation learning) copies every demonstration, good or bad.
+  <em>Filtered</em> behavior cloning (often written %BC) ranks the dataset's episodes by return,
+  keeps the top <code>percent</code> of them and imitates only those; plain BC is the special case
+  <code>percent</code> = 100. The next steps in this offline-RL family replace the hard filter with
+  a soft one: AWR weights each transition by its advantage, and AWAC and IQL learn better
+  advantages to weight with. Despite its simplicity, %BC is a strong baseline on the D4RL
+  benchmarks. In %BC the filter runs once, when the dataset is loaded, and every training step
+  then minimizes the BC loss on a minibatch of kept transitions. Reward-ranked fine-tuning of
+  language models runs the same filter-then-imitate loop again on fresh samples every
+  iteration. This challenge computes both over a whole dataset: the filter, then the BC
+  objective, which is the negative log-likelihood of the dataset's actions under the current
+  policy, averaged over all kept transitions.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(rewards, dones, log_probs, keep, loss, percent, T)</code> with the signature unchanged</li>
+  <li>Write the selection mask into <code>keep</code> (shape <code>[T]</code>, 1 for kept transitions, 0 otherwise) and the loss into <code>loss[0]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The dataset is a flat buffer of <code>T</code> transitions: episodes stored one after the other,
+  in order, as in D4RL. <code>dones[t] = 1</code> marks the <em>last</em> transition of an episode
+  (whether it terminated or hit a time limit), and the next transition starts a new episode.
+  <code>dones[T - 1]</code> is always 1, so every transition belongs to exactly one episode.
+  Number the \(E\) episodes \(0, \dots, E - 1\) in buffer order, and let episode \(e\) cover the
+  transitions \(s_e, \dots, t_e\). <code>log_probs[t]</code> is \(\log \pi(a_t \mid s_t)\), the
+  log-probability of the dataset action under the current policy.
+</p>
+<ol>
+  <li>
+    <strong>Returns.</strong> Each episode's undiscounted return is
+    \(G_e = \sum_{t = s_e}^{t_e} r_t\).
+  </li>
+  <li>
+    <strong>How many to keep.</strong> \(K = \lceil \text{percent} \cdot E / 100 \rceil\), so
+    \(1 \le K \le E\). Compute it exactly: <code>percent</code> has at most two decimals, so
+    \(b = \text{round}(100 \cdot \text{percent})\) is a whole number of basis points
+    (1 &le; \(b\) &le; 10,000) and \(K = \lceil b E / 10{,}000 \rceil = \lfloor (b E + 9{,}999) / 10{,}000 \rfloor\)
+    in integer arithmetic. Floating point gets the boundary cases wrong: \(27 / 100 \cdot 900\)
+    evaluates to 243.00000000000003 in float64, whose ceiling is 244, not 243. For the same
+    reason \(b\) must be rounded to the nearest integer, not truncated: \(4.6 \cdot 100\)
+    evaluates to 459.99999999999994. \(b E\) can exceed \(2^{31}\).
+  </li>
+  <li>
+    <strong>Ranking.</strong> Episode \(e\) ranks ahead of episode \(e'\) if \(G_e \gt G_{e'}\),
+    or if \(G_e = G_{e'}\) and \(e \lt e'\): ties go to the <strong>earlier</strong> episode. The
+    first \(K\) episodes in this order are kept.
+  </li>
+  <li>
+    <strong>Outputs.</strong> <code>keep[t]</code> = 1 if transition \(t\) belongs to a kept
+    episode, else 0. With \(\ell_t\) = <code>log_probs[t]</code> and
+    \(N = \sum_t \text{keep}[t]\) kept transitions,
+    \[
+    \text{loss} = -\frac{1}{N} \sum_{t \,:\, \text{keep}[t] = 1} \ell_t.
+    \]
+    This is a mean over transitions, so long episodes weigh more than short ones.
+  </li>
+</ol>
+<p>
+  <strong>Why rewards are multiples of 1/64.</strong> Which episodes are kept is a discrete
+  decision: if two implementations summed an episode in different orders and rounded
+  differently, they could rank two close episodes differently. Here every reward is a multiple
+  of 1/64, and the constraints below bound every episode's \(\sum_t |r_t|\) by \(2^{18}\). Any
+  partial sum of an episode is therefore a multiple of \(2^{-6}\) no larger than \(2^{18}\) in
+  magnitude, which needs at most 24 significant bits and is exact in float32. However an
+  episode is summed (in a loop, by a tree, by atomics in any order), the result is exactly
+  \(G_e\), so equal returns are true ties and the ranking is unambiguous. This guarantee covers
+  sums <em>within</em> an episode, not a prefix sum over the whole buffer, which grows far
+  beyond \(2^{18}\).
+</p>
+<p>
+  Implementations differ on the cut. The Decision Transformer code keeps the best episodes until
+  they cover <code>percent</code> of the <em>timesteps</em>, and CORL keeps
+  \(\max(1, \lfloor \text{percent} \cdot E / 100 \rfloor)\) episodes. This challenge keeps
+  \(\lceil \text{percent} \cdot E / 100 \rceil\) episodes.
+</p>
+
+<h2>Example</h2>
+<p>With <code>T</code> = 10 and <code>percent</code> = 50:</p>
+<pre>
+rewards   = [1.0, 0.5, 2.0, 0.25, 0.25, 1.0, 1.0, 2.0, -0.5, 0.0]
+dones     = [0, 1, 1, 0, 0, 1, 0, 1, 0, 1]
+log_probs = [-0.9, -1.2, -0.4, -2.3, -1.7, -0.8, -1.1, -0.6, -2.5, -1.4]
+</pre>
+<p>
+  The five episodes cover transitions 0&ndash;1, 2, 3&ndash;5, 6&ndash;7 and 8&ndash;9, with
+  returns \(G = [1.5, 2, 1.5, 3, -0.5]\). \(K = \lceil 50 \cdot 5 / 100 \rceil = \lceil 2.5 \rceil = 3\).
+  The ranking is episode 3, episode 1, then episodes 0 and 2, which tie at 1.5; episode 0 is
+  earlier, so it takes the third place. Episodes 3, 1 and 0 are kept:
+</p>
+<pre>
+keep = [1, 1, 1, 0, 0, 0, 1, 1, 0, 0]
+loss = [0.84]
+</pre>
+<p>
+  The kept log-probabilities are \(-0.9, -1.2, -0.4, -1.1, -0.6\), so
+  loss = \(4.2 / 5 = 0.84\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>T</code> &le; 16,777,216</li>
+  <li><code>rewards</code> and <code>log_probs</code> are float32; <code>dones</code> is uint8 (0 or 1) with <code>dones[T - 1]</code> = 1</li>
+  <li>Every reward is a multiple of 1/64 in [&minus;16, 16], and every episode has at most 16,384 transitions (so \(\sum_t |r_t| \le 2^{18}\) per episode)</li>
+  <li><code>log_probs</code> are finite, with |<code>log_probs[t]</code>| &le; 100</li>
+  <li>0.01 &le; <code>percent</code> &le; 100, with at most two decimals</li>
+  <li>Performance is measured with <code>T</code> = 16,777,216 (about 16,400 episodes of 1 to 2,047 transitions) and <code>percent</code> = 10</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/2106.01345">Decision Transformer: Reinforcement Learning via Sequence Modeling, Chen et al. (2021)</a> (the %BC baseline)</li>
+  <li><a href="https://arxiv.org/abs/2112.10751">RvS: What is Essential for Offline RL via Supervised Learning?, Emmons et al. (2021)</a></li>
+  <li><a href="https://arxiv.org/abs/2204.05618">When Should We Prefer Offline Reinforcement Learning Over Behavioral Cloning?, Kumar et al. (2022)</a></li>
+  <li><a href="https://arxiv.org/abs/2004.07219">D4RL: Datasets for Deep Data-Driven Reinforcement Learning, Fu et al. (2020)</a> (the flat dataset format)</li>
+  <li><a href="https://arxiv.org/abs/2304.06767">RAFT: Reward rAnked FineTuning for Generative Foundation Model Alignment, Dong et al. (2023)</a> (the same filter for language models)</li>
+  <li><a href="https://arxiv.org/abs/1910.00177">Advantage-Weighted Regression, Peng et al. (2019)</a> (the soft version of the filter)</li>
+  <li>Implementations: <a href="https://github.com/corl-team/CORL/blob/main/algorithms/offline/any_percent_bc.py">CORL <code>any_percent_bc.py</code></a> and <a href="https://github.com/kzl/decision-transformer/blob/master/gym/experiment.py">Decision Transformer <code>gym/experiment.py</code></a></li>
+</ul>

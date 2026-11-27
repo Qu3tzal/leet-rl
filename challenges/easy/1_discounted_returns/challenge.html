@@ -1,0 +1,88 @@
+<p>
+  Compute the discounted return-to-go of every step of a batch of rollouts. The return
+  \(G_t\) is what the agent actually collected from step <code>t</code> on: its reward plus the
+  discounted rewards that followed, up to the end of the episode. Policy-gradient methods turn
+  these numbers into learning signals. REINFORCE weights the gradient of each action's
+  log-probability by \(G_t\). A2C cuts rollouts after a few steps, bootstraps the rest of the
+  episode from the critic, and uses \(G_t\) both as the critic's regression target and, minus
+  \(V(s_t)\), as the advantage. The computation runs once per rollout, between collecting
+  experience and computing the loss. It is the simplest example of the <em>backward scan</em> that
+  GAE, TD(\(\lambda\)) and V-trace targets are built on. Rollouts are stored time-major: element
+  <code>[t, n]</code> is step <code>t</code> of environment <code>n</code>.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(rewards, dones, bootstrap_values, returns, gamma, T, N)</code> with the signature unchanged</li>
+  <li>Write the returns into <code>returns</code>, of shape <code>[T, N]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>rewards[t, n]</code> is the reward of step <code>t</code> in environment <code>n</code>.
+  <code>dones[t, n] = 1</code> means the episode ended with step <code>t</code>: nothing that
+  happens after step <code>t</code> belongs to its return (row <code>t + 1</code> is the first step
+  of a new episode). Every end is a true termination; this challenge does not separate time-limit
+  truncations. <code>bootstrap_values[n]</code> is the critic's value of the state reached after
+  the last step, written \(G_T\) below. It stands in for the unseen rest of the episode, so it is
+  used only when the last step did not end the episode. Zeros give pure Monte Carlo returns.
+</p>
+<p>
+  Writing \(r_t\) and \(d_t\) for <code>rewards[t, n]</code> and <code>dones[t, n]</code>, every
+  environment starts from \(G_T\) = <code>bootstrap_values[n]</code> and computes
+</p>
+
+\[
+G_t = r_t + \gamma \, (1 - d_t) \, G_{t+1} \qquad \text{for } t = T-1, \dots, 0
+\]
+
+<p>
+  with <code>returns[t, n]</code> = \(G_t\). Unrolled, \(G_t = \sum_{k=t}^{e} \gamma^{k-t} r_k\),
+  where \(e\) is the first step at or after <code>t</code> with \(d_e = 1\) (or \(T - 1\) if there
+  is none), plus \(\gamma^{T-t} \, G_T\) when \(d_k = 0\) for every <code>k</code> from
+  <code>t</code> to \(T - 1\). The reference computes in float64. <code>gamma</code> arrives as a
+  Python float, or as a 32-bit <code>float</code> in CUDA.
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>T</code> = 4, <code>N</code> = 3, <code>gamma</code> = 0.5 and
+  <code>bootstrap_values</code> = [4, -8, 100]:
+</p>
+
+\[
+\text{rewards} = \begin{bmatrix} 1 & 0 & 1 \\ 0 & 2 & 1 \\ 2 & 1 & 1 \\ 1 & -1 & 1 \end{bmatrix}, \quad
+\text{dones} = \begin{bmatrix} 0 & 0 & 0 \\ 0 & 1 & 0 \\ 1 & 0 & 0 \\ 0 & 0 & 1 \end{bmatrix}
+\]
+
+\[
+\text{returns} = \begin{bmatrix} 1.5 & 1 & 1.875 \\ 1 & 2 & 1.75 \\ 2 & -1.5 & 1.5 \\ 3 & -5 & 1 \end{bmatrix}
+\]
+
+<p>
+  In environment 0 the last step bootstraps, \(G_3 = 1 + 0.5 \cdot 4 = 3\), but the episode that
+  ends at <code>t</code> = 2 does not see it: \(G_2 = 2\), \(G_1 = 0 + 0.5 \cdot 2 = 1\) and
+  \(G_0 = 1 + 0.5 \cdot 1 = 1.5\). In environment 1, \(G_3 = -1 + 0.5 \cdot (-8) = -5\) and
+  \(G_2 = 1 + 0.5 \cdot (-5) = -1.5\) belong to the episode that starts at <code>t</code> = 2. In
+  environment 2 the last step ends the episode, so the bootstrap value 100 is ignored:
+  \(G_3 = 1\).
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>T</code> &le; 8,192 and 1 &le; <code>N</code> &le; 65,536</li>
+  <li>0 &le; <code>gamma</code> &le; 1, and <code>gamma</code> &le; 0.99 unless <code>T</code> &le; 128 (float32 rounding grows with the horizon \(1 / (1 - \gamma)\))</li>
+  <li><code>rewards</code> and <code>bootstrap_values</code> are float32, with |<code>rewards</code>| &le; 10 and |<code>bootstrap_values</code>| &le; 100; <code>dones</code> is uint8 (0 or 1)</li>
+  <li>Outputs are compared with an absolute and relative tolerance of 10<sup>-4</sup></li>
+  <li>Performance is measured with <code>T</code> = 2,048, <code>N</code> = 8,192, <code>gamma</code> = 0.99</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://doi.org/10.1007/BF00992696">Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning, Williams (1992)</a> (REINFORCE)</li>
+  <li><a href="https://arxiv.org/abs/1602.01783">Asynchronous Methods for Deep Reinforcement Learning, Mnih et al. (2016)</a> (A3C/A2C and its bootstrapped n-step returns)</li>
+  <li><a href="http://incompleteideas.net/book/the-book-2nd.html">Reinforcement Learning: An Introduction, Sutton and Barto (2018)</a>, sections 3.3 (returns) and 7.1 (n-step returns)</li>
+  <li><a href="https://arxiv.org/abs/1712.00378">Time Limits in Reinforcement Learning, Pardo et al. (2018)</a>, on why truncations should bootstrap</li>
+  <li>Implementations: <code>discounted_returns</code> in <a href="https://github.com/google-deepmind/rlax/blob/master/rlax/_src/multistep.py">rlax</a> (per-step discounts \(\gamma (1 - d_t)\), as here) and <code>discount_with_dones</code> in <a href="https://github.com/openai/baselines/blob/master/baselines/a2c/utils.py">OpenAI Baselines A2C</a> (the same <code>dones</code> convention)</li>
+</ul>

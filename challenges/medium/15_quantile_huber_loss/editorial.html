@@ -1,0 +1,214 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: how much data does a row really need?</summary>
+  <p>
+    The loss looks at \(N \times M\) pairs per row, but those pairs are built from only
+    \(2N + M\) numbers: 600 floats, 2.4 KB, for the performance test. How many bytes does the whole
+    problem have to read, and how many does the reference write?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: one row on chip</summary>
+  <p>
+    Give each batch row to one thread block. Load its targets into shared memory
+    or registers once, keep each predicted quantile's \(\theta_i\) and \(\tau_i\) in registers, form
+    every pair right there and add it to a running sum. Nothing pairwise ever has to be stored.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: make every pair cheap</summary>
+  <p>
+    With \(q = \min(|u|, \kappa)\), the Huber term is \(q\,(|u| - q/2)\) on both branches, with no
+    branch. The weight is a select between \(\tau_i\) and \(1 - \tau_i\), both computed once per
+    quantile. The constants \(1/\kappa\), \(1/M\) and \(1/B\) are one multiplication at the very end.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: 82 million float32 terms</summary>
+  <p>
+    Adding the terms one by one into a single float32 accumulator, or with one
+    <code>atomicAdd</code> per pair, loses digits once the total dwarfs each term. Sum
+    hierarchically: per quantile, then a tree over the row, then a second pass over the row sums.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the textbook implementation: it broadcasts the errors into a
+  <code>[B, N, M]</code> tensor and then applies one elementwise operation after another, the
+  absolute value, both Huber branches, the comparisons, the weights and their product, each one a
+  full pass that reads and writes 2,048 &times; 200 &times; 200 float32 values (328 MB), plus a
+  655 MB float64 copy for the final sum. That is about 11 GB of memory traffic, roughly 11 ms at the
+  RTX 4090's ~1,000 GB/s, and 2.2 GB of peak memory for a loss that is a single number.
+</p>
+<p>
+  The inputs themselves are \(3 \times 2{,}048 \times 200\) floats, 4.9 MB: <strong>5 &micro;s</strong>
+  of reading. The arithmetic is what remains: 81.9 million pairs at about 7 instructions each
+  (subtract, min, two fused multiply-adds, multiply, compare, select; the absolute value is a free
+  operand modifier) is 573 million thread instructions. The 4090 issues 128 SMs &times; 4 schedulers &times; 32 lanes = 16,384 per clock,
+  about 41 trillion per second at 2.5 GHz, so the floor is <strong>~14 &micro;s</strong>. At over
+  100 instructions per byte of input, a fused kernel is compute-bound: the goal is to read each
+  input once and spend every issue slot on those 7 instructions.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Let the compiler fuse it (PyTorch)</h3>
+<p>
+  Keep the broadcast formulation but hand it to <code>torch.compile</code>. Inductor fuses every
+  elementwise operation into the reduction, so each pair is computed in registers and summed
+  immediately: no <code>[B, N, M]</code> tensor is ever written. Sum over the targets first
+  (<code>.sum(dim=2)</code>, then <code>.sum()</code>): each (b, i) then becomes one short reduction
+  that loads \(\theta_i\) and \(\tau_i\) once and reads a contiguous target row. A single flat
+  <code>.sum()</code> over all pairs is about 2&times; slower, because every element must recover b,
+  i and j from a flat index and reload the predictions.
+</p>
+<p>
+  How the compiler sees the shapes matters even more. With <code>dynamic=False</code>, each new
+  (<code>B</code>, <code>N</code>, <code>M</code>, <code>kappa</code>) gets its own kernel, with the
+  sizes and \(\kappa\) folded in as constants. A training run has one shape, so it compiles once;
+  the tests need about 20, hence the raised recompile limit. Inductor's kernel for the performance
+  test treats the 409,600 (b, i) pairs as one flat dimension, 128 per thread block, and walks the
+  200 targets four at a time: no lane is idle and no mask survives, and it runs in about
+  21 &micro;s on the GPU. With <code>dynamic=True</code>, a single kernel serves every shape, but
+  its launch configuration is tuned for the first shape it sees, here a tiny functional test, and the
+  performance test becomes 7&times; slower. Around the kernel, Dynamo's guards and three launches
+  (the per-quantile sums, a split partial total, then the final total, scaled and copied into
+  <code>loss</code>) add about 25 &micro;s of host time.
+</p>
+
+<h3>2. One block per row, one thread per quantile (CUDA)</h3>
+<p>
+  The block stages the row's targets in shared memory and gives each thread one predicted
+  quantile: \(\theta_i\), \(\tau_i\) and \(1 - \tau_i\) live in registers, and the thread walks
+  all <code>M</code> targets. Every thread of a warp reads the same target at the same time, so each
+  shared-memory read is a single broadcast, and <code>float4</code> reads fetch four targets per
+  instruction. The compiled inner loop is exactly the 7 arithmetic instructions per pair counted
+  above, plus a quarter of a load and a little loop overhead. A warp-shuffle tree sums the row,
+  one thread writes it to a static buffer (no scratch memory is allocated per call), and a second
+  one-block kernel adds the <code>B</code> row sums in a fixed order and applies the scale
+  \(1/(\kappa M B)\). That two-pass sum is deterministic, unlike float32 atomics into one total,
+  whose result depends on the order the blocks finish in.
+</p>
+<p>
+  The row kernel runs in about 23 &micro;s, 1.6&times; the idealized floor, which assumes that
+  every scheduler issues a useful instruction on every cycle. Rounding 200 quantiles up to 7 whole
+  warps (224 lanes) costs 12%, and the loads and loop overhead another 9% (7.6 instructions per pair
+  instead of 7). The rest is cycles in which no warp has an instruction ready. Micro-tuning (deeper
+  unrolling, split accumulators, a saturating multiply in place of the min) did not help, and
+  neither did Inductor's flat mapping (one thread per (b, i) of the whole batch, targets read
+  through L1), which avoids the rounding but measured the same.
+</p>
+<p>
+  On the GPU, this kernel is in fact slightly slower than Inductor's (about 23 against
+  21 &micro;s), which is compiled for this exact shape and \(\kappa\) (step 1), while this one
+  takes the sizes and \(\kappa\) at run time. The CUDA solution's lead on the wall clock comes
+  from the host: two plain launches, no guards to check and nothing to allocate, where the
+  PyTorch solution spends about 25 &micro;s around its kernel.
+</p>
+
+<h3>3. The same fusion in JAX</h3>
+<p>
+  Under <code>jax.jit</code>, XLA performs the same fusion: the broadcast expression becomes one
+  reduction kernel over the targets, with no pairwise intermediate. XLA's kernel is slower than
+  Inductor's here (about 70 &micro;s of GPU time, whichever axes are reduced first), and JAX's
+  dispatch, including the zero-copy DLPack hand-off of the inputs, adds about as much again.
+</p>
+
+<h3>Going further</h3>
+<p>
+  Training needs the gradient as well, and it comes from the same pass:
+  \(\partial\,\text{loss} / \partial \theta_{b,i} = -\frac{1}{\kappa M B} \sum_j w_{b,i,j}\,
+  \mathrm{clip}(u_{b,i,j}, -\kappa, \kappa)\), where \(w\) is the selected weight. A fused
+  forward-and-backward kernel adds two instructions per pair and writes <code>[B, N]</code>
+  gradients. Autograd on the reference would instead save several <code>[B, N, M]</code> tensors
+  for the backward pass. Beyond that, the pairwise work itself can be avoided: for fixed
+  <code>i</code>, \(\sum_j \rho(T_j - \theta_i)\) is piecewise quadratic in \(\theta_i\), so
+  after sorting each row's targets, prefix sums of \(T\) and \(T^2\) and three binary searches
+  (at \(\theta_i - \kappa\), \(\theta_i\) and \(\theta_i + \kappa\)) give it in \(O(\log M)\) per
+  quantile. The
+  catch is cancellation: \(\sum T^2 - 2\theta \sum T + n\theta^2\) loses float32 digits when the
+  values are large compared with their spread. With values near 1,000 and a spread of a few units
+  it is off by about 10<sup>-3</sup> in float32, and a functional test checks exactly that case: this
+  approach needs float64 prefix sums, or sums of \(T - c\) around a per-row center \(c\).
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test as measured by <code>scripts/validate.py</code> on an
+  RTX 4090, typical values from several runs on a GPU shared with other work. Each time is the wall
+  clock of one call, launches and synchronization included.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (eager PyTorch, a dozen <code>[B, N, M]</code> passes)</td><td>11.8&ndash;13 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: XLA fusion</td><td>0.15&ndash;0.21 ms</td><td>~70&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code> with static shapes, fused reduction over targets</td><td>0.051&ndash;0.054 ms</td><td>~240&times;</td></tr>
+    <tr><td>CUDA: one block per row, one thread per quantile</td><td>0.027&ndash;0.030 ms</td><td>~430&times;</td></tr>
+    <tr><td>Instruction floor (573 M instructions at ~41 T/s; reading the 4.9 MB of inputs takes 0.005 ms and overlaps)</td><td>~0.014 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The reference computes its terms in float32, as the usual implementation does; only its final
+  sum is in float64 (a tenth of its memory traffic), so the speedups are not an artifact of
+  float64 arithmetic. The <code>torch.compile</code> version with <code>dynamic=True</code> measured
+  0.34 ms, for the reason given in step 1.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The sign of <code>u</code>.</strong> It is target minus prediction. Using
+    prediction minus target swaps \(\tau\) and \(1 - \tau\): the network silently learns the
+    \(1 - \tau\) quantiles. The one-pair tests give 0.3 one way and 0.7 the other.
+  </li>
+  <li>
+    <strong>Which axis \(\tau\) belongs to.</strong> The fraction belongs to the predicted quantile
+    <code>i</code> and is broadcast along the targets. With <code>N</code> &ne; <code>M</code> a wrong
+    broadcast fails loudly; with <code>N</code> = <code>M</code> (IQN's default is 64 and 64) it
+    runs and is simply wrong.
+  </li>
+  <li>
+    <strong>Normalization.</strong> A sum over <code>i</code>, a mean over <code>j</code>, a mean
+    over the batch. Averaging over <code>i</code> as well divides the loss, and therefore the
+    effective learning rate, by <code>N</code>. When porting a hyperparameter set, match the
+    codebase's convention, not just its formula.
+  </li>
+  <li>
+    <strong>\(1/\kappa\), and which Huber.</strong> IQN divides by \(\kappa\) and QR-DQN does not;
+    they agree only at \(\kappa = 1\). In PyTorch, <code>F.huber_loss(delta=kappa)</code> is
+    \(L_\kappa\), while <code>F.smooth_l1_loss(beta=kappa)</code> is \(L_\kappa / \kappa\). The branch
+    test is on \(|u|\), not on \(u\): a large negative error is linear, not quadratic.
+  </li>
+  <li>
+    <strong>Accumulation.</strong> One float32 <code>atomicAdd</code> per pair into a single
+    total is off by ~10<sup>-3</sup> after a million pairs, and on the performance test whole
+    terms fall below half an ulp of the running total and vanish. One long serial float32 chain
+    per row drifts by a systematic ~5&times;10<sup>-6</sup>. Tree reductions stay near
+    10<sup>-7</sup>, and two passes keep the result deterministic.
+  </li>
+  <li>
+    <strong>Tails.</strong> Padded lanes must add exactly 0. A padded target loaded as 0 is not
+    neutral: it produces \(u = -\theta_i\) and a real Huber term. Mask it, or give it a threshold
+    of 0 instead of \(\kappa\), which makes \(q = 0\) and the Huber term exactly 0; for a padded
+    quantile, setting both weights to 0 does the same. The CUDA kernel never forms a padded pair:
+    its extra threads (\(i \ge N\)) skip the loop and add 0 to the block sum, and the targets left
+    over after the <code>float4</code> reads go through a scalar loop. Size static buffers and the
+    final reduction for the constraints (<code>B</code> up to 4,096), not for the performance
+    test's 2,048 rows: a functional test uses the largest batch.
+  </li>
+  <li>
+    <strong>Half precision.</strong> Packed fp16 arithmetic doubles the instruction throughput,
+    but near the allowed magnitude of 1,000 fp16 rounds every input by up to 0.25, and the loss
+    is then off by 10<sup>-3</sup> or more.
+  </li>
+  <li>
+    <strong>Performance traps.</strong> <code>torch.compile(dynamic=True)</code> tuned on a small
+    shape and then reused on a large one; a flat reduction instead of one over the targets; padded
+    work (rounding 200 quantiles up to whole warps already costs the CUDA kernel 12%, and tiles
+    that round both sizes up to 256 would compute 256 &times; 256 pairs for 200 &times; 200 useful
+    ones); and, at a few tens of microseconds, host overhead: per-call
+    allocations, extra launches and Python-side kernel launch cost are all of the same order as
+    the kernel itself.
+  </li>
+</ul>

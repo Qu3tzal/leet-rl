@@ -1,0 +1,168 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what is actually sequential?</summary>
+  <p>
+    The ratios, the clipped weights \(\rho_t\) and \(c_t\), the discounts and the TD errors
+    \(\delta_t\) depend only on step \(t\)'s inputs and \(V_{t+1}\), so all \(T \times N\) of them can
+    be computed at once. Only the correction \(A_t = \text{vs}_t - V_t\) obeys a recurrence, running
+    backwards in time and independently for every trajectory:
+    \(A_t = \delta_t + \gamma_t c_t A_{t+1}\), with \(A_T = 0\). It is the GAE recurrence with
+    a coefficient that changes at every step.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the policy gradient needs nothing new</summary>
+  <p>
+    Write \(\text{td}_t = r_t + \gamma_t V_{t+1} - V_t\). Since \(\text{vs}_{t+1} = V_{t+1} + A_{t+1}\),
+    \[
+    \text{pg_advantages}_t = \rho_t \big(\text{td}_t + \gamma_t A_{t+1}\big), \qquad
+    A_t = \rho_t \, \text{td}_t + c_t \big(\gamma_t A_{t+1}\big).
+    \]
+    Both outputs of step \(t\) use the same carried \(A_{t+1}\) and even the same product
+    \(\gamma_t A_{t+1}\). There is no need for a second pass over the trajectory.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: count the bytes</summary>
+  <p>
+    Per element the problem must read four floats and one byte and write two floats: 25 bytes.
+    Everything else (the exp, the clips, the TD error) is a handful of instructions that can stay
+    in registers. How close can one kernel with one thread per trajectory get to
+    \(25 \cdot T \cdot N\) bytes at your GPU's bandwidth?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference first computes every intermediate (ratios, both clipped weights, discounts,
+  shifted values, TD errors) as a separate full-size float64 tensor. That is around twenty
+  passes over memory with up to three 64 MB operands each, after converting every input to
+  float64. It then runs the recurrence in a Python loop with five small kernels per step
+  (128 &times; 5 = 640 launches), and finishes with a few more full passes for the policy
+  gradient. Both halves cost about the same: a few milliseconds of memory traffic and a few
+  milliseconds of launch overhead.
+</p>
+<p>
+  The floor is set by memory. Each of the \(128 \times 65{,}536 = 8.4\) million elements needs
+  \(4 \cdot 4 + 1 = 17\) bytes of input and 8 bytes of output: <strong>210 MB</strong>, or
+  <strong>0.21 ms</strong> at the RTX 4090's ~1,000 GB/s. The arithmetic (one exp and about
+  fifteen flops per element, ~150 MFLOP in all) would take about 2 &micro;s, so V-trace is
+  purely memory-bound. With a short horizon (<code>T</code> = 128) the reference is "only" about
+  26 times slower than that floor, which bounds the speedup any solution can show here.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Vectorize the parallel part and fuse the step (PyTorch)</h3>
+<p>
+  Compute all importance weights, discounts and TD errors with a dozen float32 tensor
+  operations, writing straight into the output buffers: <code>vs</code> first holds
+  \(\rho_t \text{td}_t\) and <code>pg_advantages</code> holds \(\text{td}_t\). The coefficient
+  \(\gamma_t c_t\) is built in place in the ratio tensor. The recurrence is then one
+  <code>addcmul_</code> per step, and the policy gradient is one shifted <code>addcmul_</code>
+  (\(\text{td}_t + \gamma_t A_{t+1}\)) and one multiply by \(\rho_t\), before \(V_t\) is added to
+  turn \(A\) into <code>vs</code>. This is about 4&times; faster than the reference.
+</p>
+<p>
+  What is left is the 127 sequential launches (about 0.6 ms) and some fifteen full passes over
+  memory. Wrapping the elementwise parts in <code>torch.compile</code> fuses those passes, but it
+  measured only a few percent faster: the per-step launches set the floor of any approach that
+  drives the time loop from Python.
+</p>
+
+<h3>2. One kernel: one thread per trajectory (CUDA)</h3>
+<p>
+  Move the time loop into the kernel. Each thread owns one trajectory and walks it from
+  <code>t = T - 1</code> down to 0, keeping \(V_{t+1}\) and \(A_{t+1}\) in registers. At every step
+  it loads the five inputs, computes the ratio, both clips and the discount on the spot (they
+  are never written to memory), and stores \(\text{vs}_t = V_t + A_t\) and
+  \(\text{pg_advantages}_t\) in the same iteration, using the identity of Hint 2. The data is
+  time-major, so the 32 threads of a warp read 32 consecutive floats (and 32 consecutive
+  <code>dones</code> bytes) at every step: every access is coalesced, and every byte is read
+  exactly once.
+</p>
+<p>
+  How much latency hiding does this need? At one thread per trajectory, the performance test's
+  65,536 trajectories make 2,048 warps, 16 per SM: a third of what an RTX 4090 SM can keep
+  resident, but already enough loads in flight to cover memory latency. The plain loop runs at
+  about 0.237 ms. A step's loads do not depend on the carry, so the CUDA kernel unrolls the loop
+  (with <code>__restrict__</code>, so the compiler may hoist loads above earlier stores) to keep
+  several steps' loads in flight at once, but here this gains only about 2%. Launch
+  configurations barely matter either: blocks of 64 to 256 threads all measured within 5%, at
+  about 90% of the bandwidth floor and roughly 24&times; faster than the reference. With only a
+  few thousand trajectories, as in the GAE challenge, the same instruction-level parallelism
+  becomes essential.
+</p>
+
+<h3>3. A parallel scan over time (JAX)</h3>
+<p>
+  Step \(t\) is the affine map \(x \mapsto \rho_t \text{td}_t + \gamma_t c_t \, x\), and
+  \(A_t\) composes the maps of steps \(t, \dots, T-1\), applied to 0. Composition is associative,
+  so <code>jax.lax.associative_scan</code> computes every \(A_t\) in \(O(\log T)\) depth, and the
+  policy gradient is one shifted elementwise expression after it. rlax runs the same
+  recurrence with a sequential <code>lax.scan</code>. XLA materializes the scan's intermediate
+  levels, so this is about four times slower than the fused CUDA kernel here. It pays off when
+  trajectories are few and long, where one thread per trajectory leaves most of the GPU idle.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, measured on an RTX 4090:</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, ~20 full passes + 5 ops per step)</td><td>5.5 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: vectorized weights and TD errors + one fused op per step</td><td>1.3 ms</td><td>4&times;</td></tr>
+    <tr><td>JAX: associative scan</td><td>0.8&ndash;1.1 ms</td><td>~6&times;</td></tr>
+    <tr><td>CUDA: one thread per trajectory, unrolled</td><td>0.23 ms</td><td>24&times;</td></tr>
+    <tr><td>Bandwidth floor (210 MB at ~1,000 GB/s)</td><td>0.21 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The done mask appears three times.</strong> \(\gamma_t = \gamma(1 - \text{dones}_t)\)
+    multiplies the value bootstrap in \(\delta_t\), the carried trace \(A_{t+1}\), and
+    \(\text{vs}_{t+1}\) in the policy gradient. Masking with <code>dones[t + 1]</code> (CleanRL's
+    "this observation starts a new episode" convention) or forgetting one of the three leaks
+    value across episode boundaries. A test with episodes ending at the last step and a large
+    <code>bootstrap_value</code> catches it.
+  </li>
+  <li>
+    <strong>Two clips, one \(\lambda\).</strong> \(\bar\rho\) clips the weight of the TD error and of
+    the policy gradient, \(\bar c\) clips the trace, and \(\lambda\) multiplies the trace
+    <em>after</em> clipping: \(\lambda \min(\bar c, \text{ratio})\), not
+    \(\min(\bar c, \lambda\,\text{ratio})\). The trace coefficient of step \(t\) is \(c_t\), the
+    same step as the TD error it multiplies, not \(c_{t+1}\).
+  </li>
+  <li>
+    <strong>The ratio is \(\pi / \mu\)</strong>: target minus behaviour in log space. Compute it as
+    <code>exp(target - behaviour)</code>, never <code>exp(target) / exp(behaviour)</code>: the
+    log-probability of a rare action (or of a long sampled sequence) easily drops below
+    \(-104\), where float32 <code>exp</code> underflows to 0 and the quotient becomes
+    <code>0 / 0</code>.
+  </li>
+  <li>
+    <strong>The policy gradient bootstraps from \(\text{vs}_{t+1}\)</strong>, not from
+    \(V_{t+1}\) and not from \(\text{vs}_t\); at the last step \(\text{vs}_T\) is
+    <code>bootstrap_value</code>. Libraries differ when \(\lambda \lt 1\) (rlax mixes in
+    \(V_{t+1}\)), so check the convention when you port code. The \(\lambda = 0\) test separates them.
+  </li>
+  <li>
+    <strong>float32 is enough, but know its limit.</strong> The reference uses float64 so that it
+    is the exact definition, but the trace coefficient \(\gamma_t c_t \le 0.99\) forgets old
+    rounding errors. Every solution here stays within 0.05&times; the tolerance on the tests and
+    0.02&times; on the performance test, whatever order it sums in. What float32 cannot avoid is
+    cancellation: \(\text{pg_advantages}_t = \rho_t(\text{td}_t + \gamma_t A_{t+1})\) can be close
+    to 0 while \(A_{t+1}\) is as large as the return. If returns reach the hundreds (for example
+    \(\gamma = 0.99\), \(\bar\rho = 2\) and every ratio above 1), one float32 ulp of \(A\) is
+    already 3&times;10<sup>&minus;5</sup>. No summation order fixes that, and float64 arithmetic
+    runs at 1/64 of the float32 rate on GeForce GPUs, so the tests keep returns at a realistic
+    scale instead.
+  </li>
+  <li>
+    <strong>Do not split the work into kernels.</strong> Materializing the ratios or the TD
+    errors, or computing the policy gradient in a second kernel after <code>vs</code> is
+    written, re-reads inputs that one fused pass reads only once: each extra pass costs
+    another 30&ndash;70 MB of traffic on a problem whose whole floor is 210 MB.
+  </li>
+</ul>

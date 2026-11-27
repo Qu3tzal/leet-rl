@@ -6,7 +6,6 @@ Solutions are arbitrary code executed as you, so the server only listens on
 127.0.0.1 and rejects requests that do not originate from its own pages.
 """
 
-import glob
 import hashlib
 import html
 import importlib.util
@@ -29,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from core import toolchain  # noqa: E402
 from core.starters import LANGUAGES, starters  # noqa: E402
 
 CHALLENGES_DIR = ROOT / "challenges"
@@ -42,12 +42,11 @@ DIFFICULTIES = ["easy", "medium", "hard"]
 # Editorial solution files, in the order they are shown.
 SOLUTION_FILES = {
     "pytorch": "solution.pytorch.py",
-    "triton": "solution.triton.py",
     "cuda": "solution.cu",
     "jax": "solution.jax.py",
 }
 
-NVCC = os.environ.get("NVCC") or (sorted(glob.glob("/usr/local/cuda*/bin/nvcc")) or ["nvcc"])[-1]
+NVCC = toolchain.nvcc()
 
 
 def command_output(*cmd):
@@ -64,7 +63,6 @@ def load_info():
         "gpu": gpu.strip() or "Unknown GPU",
         "versions": {
             "pytorch": f"PyTorch {version('torch')}",
-            "triton": f"Triton {version('triton')}",
             "cuda": f"CUDA {nvcc_release.group(1)}" if nvcc_release else "nvcc not found",
             "jax": f"JAX {version('jax')}",
         },

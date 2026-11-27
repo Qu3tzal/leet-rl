@@ -1,0 +1,133 @@
+<p>
+  Build the C51 learning target and its cross-entropy loss for a minibatch of transitions.
+  Distributional DQN (C51, and Rainbow after it) predicts the whole distribution of the return as
+  probabilities over <code>K</code> fixed atoms \(z_0 \lt z_1 \lt \dots \lt z_{K-1}\). To build
+  the target of a transition, the target network's next-state distribution is pushed through the
+  Bellman update \(r + \gamma z\). That shifts and shrinks the atoms so they no longer sit on the
+  support. The <em>categorical projection</em> then splits the probability of every moved atom
+  between its two nearest atoms, and the online network is trained to match the result. This
+  runs on every minibatch of every update, so it is the hot path of the C51 learner.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(next_probs, rewards, dones, log_probs, projected, loss, gamma, v_min, v_max, B, K)</code> with the signature unchanged</li>
+  <li>Write the projected target distribution into <code>projected</code>, of shape <code>[B, K]</code>, and the mean cross-entropy into <code>loss</code>, of shape <code>[1]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  Row <code>i</code> is one transition. <code>next_probs[i]</code> is the target network's
+  distribution \(p_{i,\cdot}\) at the greedy next action, <code>rewards[i]</code> is \(r_i\), and
+  <code>dones[i]</code> is \(d_i\). <code>log_probs[i]</code> holds the online network's
+  log-probabilities at the action that was taken. The atoms are evenly spaced from
+  <code>v_min</code> to <code>v_max</code>:
+</p>
+
+\[
+\Delta z = \frac{v_{\max} - v_{\min}}{K - 1}, \qquad z_j = v_{\min} + j \, \Delta z, \qquad j = 0, \dots, K - 1
+\]
+
+<p>
+  Each source atom \(j\) moves to \(\hat{T}z_{ij}\), clipped to the support, which lands at the
+  fractional atom position \(b_{ij}\):
+</p>
+
+\[
+\hat{T}z_{ij} = \operatorname{clip}\big(r_i + \gamma \, (1 - d_i) \, z_j,\; v_{\min},\; v_{\max}\big),
+\qquad
+b_{ij} = \frac{\hat{T}z_{ij} - v_{\min}}{\Delta z} \in [0, K - 1]
+\]
+
+<p>
+  With \(l = \lfloor b_{ij} \rfloor\) and \(u = \lceil b_{ij} \rceil\), source \(j\) adds
+  \(p_{ij} (u - b_{ij})\) to \(m_{i,l}\) and \(p_{ij} (b_{ij} - l)\) to \(m_{i,u}\). When
+  \(b_{ij}\) is an integer, \(l = u\) and both of those weights are 0: then the
+  <strong>whole</strong> \(p_{ij}\) goes to atom \(l\). Both cases are the same formula, a triangle
+  ("hat") kernel of width one atom:
+</p>
+
+\[
+m_{ik} = \sum_{j=0}^{K-1} p_{ij} \, \max\big(0,\; 1 - |b_{ij} - k|\big),
+\qquad
+\text{loss} = -\frac{1}{B} \sum_{i=0}^{B-1} \sum_{k=0}^{K-1} m_{ik} \, \text{log_probs}_{ik}
+\]
+
+<ul>
+  <li><code>projected[i, k]</code> is \(m_{ik}\), and <code>loss[0]</code> is the loss.</li>
+  <li><code>dones[i] = 1</code> means the next state is terminal, so nothing is bootstrapped:
+    \(\hat{T}z_{ij} = \operatorname{clip}(r_i)\) for every \(j\), and the row's whole mass lands on
+    the one or two atoms around \(r_i\). <code>gamma</code> = 0 has the same effect on every row.</li>
+  <li>Moved atoms outside \([v_{\min}, v_{\max}]\) are clipped to the nearest end, so their mass
+    goes entirely to atom 0 or atom <code>K - 1</code>.</li>
+  <li>Mass is conserved: each row of <code>projected</code> sums to the sum of that row of
+    <code>next_probs</code>.</li>
+  <li><code>log_probs</code> is used as given: do not clamp or renormalize it.</li>
+  <li>\(m\) depends continuously on \(b\), so computing \(b\) in float32 is fine, including when it
+    lands a hair off an integer. Rounding can also push \(b\) a hair outside \([0, K - 1]\), so
+    clamp it there before indexing.</li>
+  <li>Compute \(\Delta z\) from <code>v_min</code>, <code>v_max</code> and <code>K</code> as defined
+    above. Taking it as the difference of two float32 atoms, \(z_1 - z_0\) (as CleanRL does), loses
+    up to \(\log_2(K - 1)\) bits of precision, and \(b\) multiplies that error by up to \(K - 1\).
+    At <code>K</code> = 128 the error in \(b\) reaches a few \(10^{-4}\) of an atom, which fails
+    the comparison.</li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 4, <code>K</code> = 5, <code>gamma</code> = 0.5, <code>v_min</code> = -2 and
+  <code>v_max</code> = 2, so \(\Delta z = 1\) and the atoms are \(z = (-2, -1, 0, 1, 2)\). The
+  inputs are <code>rewards</code> = [0.5, 1, 2, -1.5], <code>dones</code> = [0, 1, 0, 0], every row
+  of <code>log_probs</code> equal to \(\log(0.1, 0.2, 0.4, 0.2, 0.1)\) = [-2.302585, -1.609438,
+  -0.916291, -1.609438, -2.302585], and
+</p>
+
+\[
+\text{next_probs} = \begin{bmatrix}
+0.1 & 0.2 & 0.4 & 0.2 & 0.1 \\
+0.2 & 0.2 & 0.2 & 0.2 & 0.2 \\
+0.5 & 0.2 & 0.1 & 0.1 & 0.1 \\
+0.1 & 0.1 & 0.2 & 0.3 & 0.3
+\end{bmatrix}
+\quad\Longrightarrow\quad
+\text{projected} = \begin{bmatrix}
+0 & 0.05 & 0.45 & 0.45 & 0.05 \\
+0 & 0 & 0 & 1 & 0 \\
+0 & 0 & 0 & 0.6 & 0.4 \\
+0.3 & 0.55 & 0.15 & 0 & 0
+\end{bmatrix}
+\]
+
+<pre>
+loss = [1.635431]
+</pre>
+
+<ul>
+  <li>Row 0: \(\hat{T}z = 0.5 + 0.5 z = (-0.5, 0, 0.5, 1, 1.5)\), so \(b = (1.5, 2, 2.5, 3, 3.5)\).
+    Sources 1 and 3 land exactly on atoms 2 and 3 and keep all of their mass there.</li>
+  <li>Row 1 is terminal: every source moves to \(\hat{T}z = r = 1\), which is atom 3.</li>
+  <li>Row 2: \(\hat{T}z = (1, 1.5, 2, 2.5, 3)\) clips to \((1, 1.5, 2, 2, 2)\): sources 2, 3 and 4
+    all land on the last atom.</li>
+  <li>Row 3: \(\hat{T}z = (-2.5, -2, -1.5, -1, -0.5)\) clips to \((-2, -2, -1.5, -1, -0.5)\), so
+    \(b = (0, 0, 0.5, 1, 1.5)\).</li>
+  <li>The per-row cross-entropies are 1.332179, 1.609438, 1.886697 and 1.713410; their mean is the
+    loss.</li>
+</ul>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 1,048,576 and 2 &le; <code>K</code> &le; 128</li>
+  <li>0 &le; <code>gamma</code> &le; 1, and -1,000 &le; <code>v_min</code> &le; 0 &le; <code>v_max</code> &le; 1,000 with <code>v_min</code> &lt; <code>v_max</code></li>
+  <li><code>next_probs</code> is float32, nonnegative, with rows that sum to 1 (up to rounding); <code>log_probs</code> is float32, finite and &le; 0</li>
+  <li><code>rewards</code> is float32 with |<code>r</code>| &le; 1,000; <code>dones</code> is uint8 (0 or 1)</li>
+  <li>Performance is measured with <code>B</code> = 524,288, <code>K</code> = 51, <code>gamma</code> = 0.99, <code>v_min</code> = -10, <code>v_max</code> = 10</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1707.06887">A Distributional Perspective on Reinforcement Learning, Bellemare, Dabney and Munos (2017)</a>: C51 and the projection (Algorithm 1)</li>
+  <li><a href="https://arxiv.org/abs/1710.02298">Rainbow: Combining Improvements in Deep Reinforcement Learning, Hessel et al. (2017)</a></li>
+  <li><a href="https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/c51.py">CleanRL <code>c51.py</code></a>: the scatter form, with its <code>l == u</code> fix</li>
+  <li><a href="https://github.com/google/dopamine/blob/master/dopamine/agents/rainbow/rainbow_agent.py">Dopamine <code>project_distribution</code></a>: the hat-kernel (gather) form</li>
+</ul>

@@ -1,0 +1,257 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: where does an iteration spend its time?</summary>
+  <p>
+    Everything in a CG iteration except the Fisher-vector product touches a handful of
+    <code>P</code>-vectors (a few KB). The product touches <code>jac</code>, 134 MB (128 MiB) at
+    the performance size. How many times does the obvious product, <code>J v</code> followed by
+    <code>J^T w</code>, read <code>jac</code>? What is the least it could read?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: what does w<sub>b</sub> depend on?</summary>
+  <p>
+    \(w_b = p_b \odot u_b - p_b (p_b^\top u_b)\) needs only \(u_b = J_b v\): the products of
+    one state never wait for another state. One state's slice \(J_b\) is at most 64 KB, so it can be
+    loaded once and kept on chip (registers, shared memory or L2) while both \(J_b v\) and
+    \(J_b^\top w_b\) are computed from it.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: never ask the CPU</summary>
+  <p>
+    \(\alpha\), \(\beta\) and \(\rho\) are scalars computed on the GPU. Reading one on the host
+    (<code>.item()</code>, or a Python <code>if</code> on a GPU tensor) stalls the CPU until
+    the GPU has drained its queue, and the GPU then idles while the next kernels are launched.
+    Keep them in device memory, and make the stopping rule arithmetic (\(\alpha = 0\)) instead of
+    a branch.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: 128 MiB of data, 72 MiB of cache</summary>
+  <p>
+    An RTX 4090 has a 72 MiB L2 cache. When one Fisher-vector product ends, the last half of
+    <code>jac</code> it read is still in L2. In which order should the next product read
+    <code>jac</code>?
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition, written for clarity: it converts <code>jac</code> to float64
+  (read 134 MB, write 268 MB), then runs each Fisher-vector product as two separate
+  matrix-vector products, \(u = J d\) and \(J^\top w\), each streaming all 268 MB of the float64
+  Jacobian. Ten iterations move about 5.8 GB, plus a host synchronization per iteration for the
+  stopping test. Its cuBLAS kernels already run close to memory bandwidth, so the reference is
+  slow because of the bytes it moves, not because of launch overhead. That bounds the possible
+  speedup: there is no 100&times; here, only the factors that come from moving fewer bytes.
+</p>
+<p>
+  Those factors, for the performance test (<code>jac</code> is 2,048 &times; 8 &times; 2,048
+  floats = 134 MB):
+</p>
+<ul>
+  <li><strong>Float32</strong> halves every byte. Careful float32 CG on this well-conditioned
+    system stays within 2e-6 of float64, so this is free: two passes per iteration,
+    10 &times; 2 &times; 134 MB = 2.7 GB, a <strong>2.7 ms</strong> floor at ~1,000 GB/s.</li>
+  <li><strong>Fusing the two products per state</strong> reads <code>jac</code> once per
+    iteration: 1.34 GB, a <strong>1.34 ms</strong> floor.</li>
+  <li><strong>Reusing L2 across iterations</strong>: up to 72 MiB (75 MB) of each pass can still
+    be cached when the next one starts. If all of it were reused, DRAM would see
+    134 MB + 9 &times; 59 MB = 0.66 GB, a <strong>0.66 ms</strong> floor. In practice only part
+    of that reuse shows up.</li>
+</ul>
+<p>
+  The alternative is to <strong>materialize</strong> \(F\): form \(W_b = (\operatorname{diag}(p_b) - p_b p_b^\top) J_b\)
+  in one pass, compute \(F = J^\top W / B\) as one \(P \times B A\) by \(B A \times P\) matrix
+  product, then run CG on a 16 MiB matrix that sits in L2 (each iteration then costs about 10
+  &micro;s). The product costs \(2 B A P^2\) = 137 GFLOP: 1.66 ms at the 4090's 82.6 TFLOP/s fp32
+  peak, 2.2 ms with cuBLAS (63 TFLOP/s measured). Tensor cores do not help, because TF32 and bf16
+  products are not accurate enough. The fused matrix-free product costs \(4 B A P\) bytes per
+  iteration, so materializing wins when
+</p>
+
+\[
+\text{iters} \gt \frac{2 B A P^2 / \text{FLOP/s}}{4 B A P / \text{bandwidth}} = \frac{P \cdot \text{bandwidth}}{2 \cdot \text{FLOP/s}}
+= \frac{2048 \times 10^{12}}{2 \times 82.6 \times 10^{12}} \approx 12
+\]
+
+<p>
+  at peak throughput, or about 16 with the throughput cuBLAS actually reaches. Exploiting symmetry
+  halves the flops: since \(\operatorname{diag}(p) - p p^\top = S S^\top\) with
+  \(S = (I - p \mathbf{1}^\top) \operatorname{diag}(\sqrt{p})\) (this uses \(\sum_a p_a = 1\)),
+  \(F = \frac{1}{B}\sum_b \tilde J_b^\top \tilde J_b\) with
+  \(\tilde J_b = \operatorname{diag}(\sqrt{p_b})(J_b - \mathbf{1} p_b^\top J_b)\), a symmetric rank-k
+  update (SYRK). That moves the crossover to about 6 iterations at peak. PyTorch exposes no SYRK,
+  though, and a hand-written fp32 SYRK reaching 70% of peak (about 1.2 ms, plus 0.27 ms to form
+  \(\tilde J\)) still loses to the fused matrix-free kernel with L2 reuse. More importantly, the
+  crossover grows with <code>P</code>, and \(F\) needs \(P^2\) floats: 16 MiB here, 40 GB for a
+  policy with \(10^5\) parameters. That is why TRPO implementations never form \(F\).
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32, two cuBLAS products, scalars on the GPU</h3>
+<p>
+  View <code>jac</code> as one \(BA \times P\) matrix: \(u = J d\) is one <code>torch.mv</code>,
+  \(w\) is three elementwise kernels, and <code>torch.addmv</code> computes
+  \(\mu d + J^\top w / B\) in one go. Write the CG update with 0-d tensors
+  (<code>torch.where(rho &gt; threshold, rho / dot, 0)</code>) so that nothing is read back to the
+  host: the CPU then queues all ten iterations ahead of the GPU, and the GPU never idles. This is
+  at the two-pass floor: 2.9 ms against 2.7 ms. A <code>.item()</code> per iteration would add
+  a GPU drain and a launch gap to every iteration, which hurts most once the product is fused
+  (step 3): in <code>solution.cu</code> a whole iteration takes only about 0.1 ms.
+</p>
+
+<h3>2. Fuse at the scale of the L2 cache, with cuBLAS only (PyTorch)</h3>
+<p>
+  Fusion does not need a custom kernel if it happens at a coarser grain. Split the states into
+  slabs of half the L2 size (36 MiB, 576 states) and run both products slab by slab: the
+  second product then reads a slab that the first one has just brought into L2, so
+  <code>jac</code> leaves DRAM once per iteration. Alternating the slab order between iterations
+  also reuses the last slab of the previous product. The price is more, smaller kernels, so the
+  launch count matters: <code>solution.pytorch.py</code> precomputes the tiny matrices
+  \(M_b = \operatorname{diag}(p_b) - p_b p_b^\top\) ([B, A, A], 512 KB) once, so that \(w\) is one
+  <code>bmm</code> per slab instead of three kernels. Smaller slabs reuse L2 better but make the
+  loop CPU-bound: 16 MiB slabs are slower than 32 MiB ones. Result: 1.95 ms.
+</p>
+
+<h3>3. One pass per product: a fused per-state kernel (CUDA)</h3>
+<p>
+  In <code>solution.cu</code>, each block owns a contiguous range of states. For each state it
+  loads the \(A \times P\) slice once, computes \(u_b = J_b d\), \(w_b\), and adds
+  \(J_b^\top w_b\) into an accumulator over all <code>P</code> columns: each thread keeps the
+  partial sums of its columns in registers for the block's whole range. At the end each block
+  adds its accumulator into \(z\) with one atomic add per column (a few hundred thousand atomics,
+  instead of one per state and column). A second kernel, a single block, then finishes the
+  iteration: it scales and damps \(z\), computes \(d^\top z\), \(\alpha\), updates \(x\) and
+  \(r\), computes \(\rho\), \(\beta\) and the new direction, and zeroes \(z\) for the next
+  product. Two launches per iteration, no host synchronization.
+</p>
+<p>
+  The slice is staged through shared memory (the slice, at most 64 KB, plus the direction vector:
+  up to 96 KB of the 99 KB a block can use). The constraints cap a slice at 64 KB, so every
+  allowed size fits and the kernel needs no fallback path. The next state's slice is prefetched
+  into registers while the current one is processed from shared memory, so DRAM keeps streaming
+  during the arithmetic; these loads use <code>__ldcg</code>, which caches in L2 only, where the
+  data is reused (step 4). \(J_b d\) runs one warp per action row, \(w_b\) one warp, and
+  \(J_b^\top w_b\) one thread per column. Each product now reads <code>jac</code> from DRAM once,
+  so on its own this kernel cannot beat the 1.34 ms floor.
+</p>
+
+<h3>4. Read what L2 still holds: one wave, alternating direction (CUDA)</h3>
+<p>
+  Launch exactly one block per SM (128 on an RTX 4090), so that all of them run at the same
+  time and each streams its own contiguous share of <code>jac</code>: <code>solution.cu</code>
+  queries the SM count once and gives each block \(\lceil B / \text{SMs} \rceil\) states. When a
+  product ends, each block's most recently read states (about half of <code>jac</code> in all)
+  are still in L2. On odd iterations, every block walks its states backwards, so it starts with
+  exactly those. This brings <code>solution.cu</code> to 1.07 ms, below the "read
+  <code>jac</code> once per iteration" floor. It relies on all blocks running in one wave. With
+  twice as many blocks the grid runs in two waves, the second wave reads the other half of
+  <code>jac</code>, and the benefit disappears.
+</p>
+
+<h3>5. JAX</h3>
+<p>
+  <code>solution.jax.py</code> writes the CG loop as a <code>jax.lax.fori_loop</code>, so the whole
+  solve is one compiled XLA program and the scalars never leave the GPU, with the two-pass product
+  of step 1. <code>jax.scipy.sparse.linalg.cg(fvp, g, tol=1e-10, maxiter=iters)</code> implements
+  exactly the same recurrence and stopping rule, but spends one extra product on
+  \(r_0 = g - H x_0\). Result: 3.2&ndash;4.3 ms, slower than the same two-pass loop in PyTorch on
+  this machine, so fusing the two products (steps 2 to 4) is where the speed is.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 that other work shares,
+  typical of several runs (expect &plusmn;10%, more for JAX):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, two products per iteration, host sync)</td><td>7.0 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: <code>fori_loop</code>, two products per iteration (<code>solution.jax.py</code>)</td><td>3.2&ndash;4.3 ms</td><td>1.6&ndash;2.2&times;</td></tr>
+    <tr><td>PyTorch: materialized \(F\) (cuBLAS GEMM, then CG on \(F\))</td><td>3.4 ms</td><td>2.1&times;</td></tr>
+    <tr><td>PyTorch: float32, two GEMVs per product, scalars on the GPU</td><td>2.9 ms</td><td>2.4&times;</td></tr>
+    <tr><td>PyTorch: L2-sized slabs, alternating order (<code>solution.pytorch.py</code>)</td><td>1.95 ms</td><td>3.6&times;</td></tr>
+    <tr><td>CUDA: shared-memory staging, one wave, alternating direction (<code>solution.cu</code>)</td><td>1.07 ms</td><td>6.5&times;</td></tr>
+    <tr><td>Floor: <code>jac</code> from DRAM once per iteration (1.34 GB at ~1,000 GB/s)</td><td>1.34 ms</td><td></td></tr>
+    <tr><td>Floor: with all of L2 reused between iterations (0.66 GB)</td><td>0.66 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The rows without a file name were measured with the same harness, from variants of the solutions.
+  The best solution, <code>solution.cu</code>, is about 6.5&times; faster than the reference,
+  not the 10&ndash;100&times; of launch-bound problems: the reference already streams memory at
+  about 830 GB/s, so the speedup is the ratio of bytes moved, 5.8 GB against about 1 GB
+  (float32, one pass per iteration, part of it from L2).
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The Fisher of a softmax is \(\operatorname{diag}(p) - p p^\top\).</strong> Dropping
+    the \(- p p^\top\) term, or centering \(u\) by its plain mean instead of the
+    \(p\)-weighted mean \(p^\top u\), gives a different matrix. A deterministic policy (one-hot
+    \(p\)) has zero Fisher; the tests use one.
+  </li>
+  <li>
+    <strong>Average over states, damp the direction.</strong> \(F\) has a \(1/B\), and the
+    damping enters as \(+\mu d_k\) inside every product, not as a term added to \(g\) or
+    to the result.
+  </li>
+  <li>
+    <strong>Exactly <code>iters</code> iterations.</strong> TRPO's CG is truncated on purpose. A
+    direct solve, a CG run to convergence, or one iteration more or fewer gives a different
+    \(x\). On the ill-conditioned tests each of these mistakes moves \(x\) by more than 1.5% of
+    its largest element, 150 times the tolerance.
+  </li>
+  <li>
+    <strong>The stopping rule is not optional in float32.</strong> When the system is easy
+    (\(F = 0\), or low rank), the recursively updated residual keeps shrinking by about
+    \(10^{-7}\) per iteration after convergence and underflows within a few iterations. Then
+    \(d^\top z\) rounds to 0 while \(\rho\) is still a positive subnormal, and \(\alpha\) becomes
+    infinite. Stopping only when \(\rho = 0\) fails this way on most inputs with damping 0.001,
+    whether the dot products come from cuBLAS or from your own kernel. Spinning Up's
+    \(\alpha = \rho / (d^\top z + 10^{-8})\) does not help: \(\beta = 0/0\) as soon as
+    \(\rho\) reaches exactly 0, for example when \(g = 0\).
+  </li>
+  <li>
+    <strong>No absolute constants.</strong> CG is invariant to the scale of \(g\): multiplying
+    \(g\) by \(c\) multiplies every \(x_k\) by \(c\). Baselines' absolute test
+    \(\rho_k \lt 10^{-10}\) and Spinning Up's \(10^{-8}\) in the denominator of \(\alpha\) break
+    that invariance. Real policy gradients can be tiny: with entries of about \(10^{-6}\)
+    (\(\rho_0 \approx 3 \cdot 10^{-10}\), \(d^\top z \approx 3 \cdot 10^{-11}\)), the absolute test
+    stops CG after an iteration or two (\(x\) off by 7&ndash;20%), and the epsilon makes every step
+    far too short (\(x\) off by about 98%). A functional test uses such a gradient. The relative
+    threshold \(10^{-20} \rho_0\) scales with \(g\).
+  </li>
+  <li>
+    <strong>Update order.</strong> \(d_{k+1} = r_{k+1} + \beta_k d_k\) uses the
+    <em>new</em> residual, and \(\beta_k = \rho_{k+1} / \rho_k\). The output buffer starts as
+    garbage, so set \(x_0 = 0\) explicitly.
+  </li>
+  <li>
+    <strong>Host synchronizations.</strong> A Python <code>if rho == 0</code> or an
+    <code>.item()</code> per iteration costs a GPU drain and a launch gap every iteration.
+  </li>
+  <li>
+    <strong>Allocations in the hot path.</strong> <code>cudaMallocAsync</code> from the default
+    memory pool returns its memory to the driver at every synchronization and then takes about 0.5
+    ms to map it again. Allocating the CUDA solution's 25 KB of scratch on every call added 0.2 to
+    0.6 ms per call, against about 1 ms of work. Keep a persistent buffer.
+  </li>
+  <li>
+    <strong>The last range of states.</strong> With one block per SM, each block takes
+    \(\lceil B / \text{SMs} \rceil\) states, and <code>B</code> rarely divides evenly: launch
+    \(\lceil B / \text{per block} \rceil\) blocks and clamp the last range to <code>B</code>.
+    Rounding the block count down drops the trailing states; a functional test uses a prime
+    <code>B</code> to catch it. An unclamped range reads past the end of <code>jac</code>, which
+    may go unnoticed when the memory there happens to be zero, so do not rely on the tests for it.
+  </li>
+  <li>
+    <strong>Atomics and reduction order.</strong> Float atomics make the summation order, and
+    the last bits of \(x\), vary from run to run. That is harmless at this tolerance. One atomic
+    per state and column (4M per product here) is not: accumulate per block first.
+  </li>
+</ul>

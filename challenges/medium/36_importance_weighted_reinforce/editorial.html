@@ -1,0 +1,211 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: never form the product</summary>
+  <p>
+    An episode's weight is a product of \(L_n\) per-step ratios. A thousand ratios of 1.1 multiply to
+    \(2.5 \times 10^{41}\), beyond float32's largest value, and a thousand of 0.9 to
+    \(1.7 \times 10^{-46}\), below its smallest. Sums of log-ratios have no such problem: keep
+    everything in log space until the very end.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: only differences of log-weights matter</summary>
+  <p>
+    Self-normalization is a softmax over the batch, and a softmax does not change when the same
+    constant is subtracted from every input. Subtract the largest log-weight and every exponent is
+    \(\le 0\): nothing overflows, and the largest term is exactly 1, so the sum cannot underflow
+    to 0 either. The catch: that max is a <em>global</em> property of the batch.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: two numbers per episode</summary>
+  <p>
+    The \([N, T]\) inputs only feed two row sums, \(\log w_n\) and \(S_n\); everything after them
+    works on \(3N\) numbers. The row sums stop at the episode's length, so a kernel that knows
+    <code>lengths[n]</code> before touching row <code>n</code> never has to read the padding at all.
+    How many bytes does that leave, and how long do they take at your GPU's bandwidth?
+  </p>
+</details>
+<details>
+  <summary>Hint 4: merge softmax summaries</summary>
+  <p>
+    Summarize a group of episodes by its max \(m\) and \(z = \sum e^{\log w - m}\). Two summaries
+    combine exactly: rescale each \(z\) to the larger max, then add. Carry two more sums with the
+    same rescaling (\(\sum e^2\) for the ESS, \(\sum e \, G S\) for the loss) and all three outputs
+    come out of one pass over the episodes.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written out in vectorized float64: it converts both inputs to
+  float64 (a 262 MB copy each), builds the mask, subtracts, selects and sums, each step a separate
+  kernel making a full pass over \([N, T]\) float64 arrays. That is about 3.2 GB of memory traffic
+  for the performance test, plus the garbage it reads in the padding.
+</p>
+<p>
+  The work itself is two row sums. Only the real steps matter: with lengths uniform in
+  [1, 1,000], the 32,768 episodes hold about 16.4 million real steps, and each needs one
+  <code>log_probs</code> and one <code>behavior_log_probs</code> value, so <strong>131 MB</strong>; the
+  per-episode vectors add 0.4 MB. At the RTX 4090's ~1,000 GB/s that is a
+  <strong>0.13 ms</strong> floor. A kernel that reads the whole padded rows moves twice as much
+  (262 MB, 0.26 ms). The batch-level softmax, the ESS and the loss touch only 3 &times; 32,768
+  numbers and should cost microseconds.
+</p>
+
+<h2>Approach</h2>
+<h3>1. One fused pass (PyTorch, JAX)</h3>
+<p>
+  The same vectorized code in float32 already avoids the float64 copies, but run eagerly, the
+  mask, the subtraction, both selections and both sums are each a kernel making a pass over the
+  \([N, T]\) data: about 1.3 GB of traffic and 1.4 ms. <code>torch.compile</code> fuses all of them
+  into one reduction kernel that reads each input once and produces both row sums, plus a few
+  tiny kernels for the softmax, the ESS and the loss (<code>solution.pytorch.py</code>). It compiles
+  one kernel per shape (<code>dynamic=False</code>, with a higher recompilation limit for the 17
+  test shapes), for a reason given under Pitfalls. XLA performs the
+  same fusion on the plain <code>jnp.where</code> / <code>sum</code> / <code>jax.nn.softmax</code> code
+  (<code>solution.jax.py</code>). Both still read the padded entries: a compiled
+  <code>where(mask, x, 0)</code> loads <code>x</code>, then selects.
+</p>
+
+<h3>2. Read only the real steps (CUDA)</h3>
+<p>
+  A hand-written kernel loads the episode length first and stops there, which halves the traffic
+  for this length distribution. In <code>solution.cu</code> one warp owns one episode: its 32 lanes
+  stride along the row, so every warp load is 128 contiguous bytes, and the loop ends at
+  <code>lengths[n]</code>, so the padding is never read. The loop is unrolled four times so that
+  each lane has eight loads in flight instead of two; without the unroll the kernel takes 0.21 ms
+  instead of 0.15 ms (CUDA events), because two loads per lane are too few to cover DRAM latency.
+</p>
+<p>
+  Each row reduction accumulates the per-step <em>difference</em> \(\log\pi - \log\mu\), which is
+  small, and separately \(\log\pi\) for \(S_n\). A butterfly of warp shuffles
+  (<code>__shfl_xor_sync</code>) finishes the row: after five exchanges every lane holds both sums,
+  and lane 0 writes \(\log w_n\).
+</p>
+
+<h3>3. The global softmax, merged online</h3>
+<p>
+  The softmax needs the batch-wide max before any weight can be computed, but a second pass over
+  the \([N, T]\) data would double the cost. Instead, each group of episodes is summarized relative
+  to its own max \(m\): \(z = \sum e\), \(z_2 = \sum e^2\) and \(a = \sum e \, G_n S_n\), with
+  \(e = \exp(\log w_n - m)\). Two summaries \(x\) and \(y\) merge exactly:
+</p>
+\[
+m = \max(m_x, m_y), \quad z = z_x e^{m_x - m} + z_y e^{m_y - m}, \quad
+z_2 = z_{2,x} e^{2(m_x - m)} + z_{2,y} e^{2(m_y - m)}, \quad a = a_x e^{m_x - m} + a_y e^{m_y - m}
+\]
+<p>
+  The merge is associative (it is the online softmax of Milakov and Gimelshein, the same trick
+  FlashAttention uses), so the summaries can be combined in any grouping, and
+  <code>solution.cu</code> uses it at every level. The row kernel is <em>persistent</em>: at most
+  1,024 blocks of 8 warps loop over all the episodes, and each warp folds its episodes into a
+  running summary with the same merge, one episode \(\{m = \log w_n, z = z_2 = 1, a = G_n S_n\}\) at
+  a time. One thread per block then merges the 8 warp summaries from shared memory. That leaves at
+  most 1,024 partial summaries, which live in a static <code>__device__</code> array, so
+  <code>solve</code> never allocates memory. The row kernel also writes each \(\log w_n\) into
+  <code>weights</code>, which doubles as scratch.
+</p>
+<p>
+  A second kernel, one thread per episode, merges all the partials into the global
+  \((M, Z, Z_2, A)\), normalizes the weights in place with \(\exp(\log w_n - M) / Z\), and writes
+  \(\text{ess} = Z^2 / Z_2\) and \(\text{loss} = -A / Z\). Every block merges all the partials
+  itself (at most 1,024 &times; 16 bytes, served from L2): each thread folds a strided subset, a
+  butterfly of shuffles merges the warp, and shared memory merges the warps. Repeating this small
+  merge in every block saves a third launch whose only job would be to combine the partials.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 (typical values over several
+  submissions: the GPU was shared with other work, which occasionally adds a millisecond):
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (vectorized float64, ~10 passes over memory)</td><td>4.0 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused pass over the padded rows</td><td>0.31 ms</td><td>13&times;</td></tr>
+    <tr><td>JAX: XLA fusion, one pass over the padded rows</td><td>0.48&ndash;0.58 ms</td><td>~7.5&times;</td></tr>
+    <tr><td>CUDA: warp per episode, persistent grid, two kernels</td><td>0.20 ms</td><td>20&times;</td></tr>
+    <tr><td>Bandwidth floor (131 MB at ~1,000 GB/s)</td><td>0.13 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  The runner times each call with the host clock, on fresh inputs, so the times include launch
+  and synchronization overhead. Measured with CUDA events, the CUDA solution, the fastest, takes
+  0.15 ms for its two kernels, which sustains 87% of the bandwidth the floor assumes; the fused
+  kernels of <code>torch.compile</code> and XLA take 0.26 and 0.29 ms, the cost of reading the
+  padding. JAX's remaining quarter of a millisecond is per-call dispatch overhead on the host.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Exponentiating before normalizing.</strong> \(e^{150}\) is <code>inf</code> in float32 and
+    \(e^{-128}\) is 0, so <code>exp(log_w) / exp(log_w).sum()</code> returns <code>inf / inf</code> or
+    <code>0 / 0</code>, both <code>NaN</code>. The same goes for the ESS computed from raw ratios,
+    \((\sum \rho)^2 / \sum \rho^2\): correct on paper, overflowing in practice. Two functional tests
+    put the log-weights near +150 and near &minus;128.
+  </li>
+  <li>
+    <strong>Masking by multiplication.</strong> The padding holds values up to \(\pm 3.4 \times
+    10^{38}\), so \(\log\pi - \log\mu\) overflows to <code>inf</code> there, and
+    <code>inf * 0 = NaN</code>. Select (<code>where</code>) or stop at the length, never multiply by a
+    0/1 mask.
+  </li>
+  <li>
+    <strong>Difference of sums.</strong> \(\sum \log\pi - \sum \log\mu\) equals \(\sum (\log\pi -
+    \log\mu)\) on paper, but for a 4,000-step episode each sum is about &minus;3,700, where
+    consecutive float32 values are \(2.4 \times 10^{-4}\) apart. The rounding errors of the two sums
+    land directly in \(\log w_n\), and from there in the relative error of the weight: about
+    \(4 \times 10^{-4}\) on the long-episode test, twice the tolerance. Summing the small
+    differences keeps it near \(10^{-6}\).
+  </li>
+  <li>
+    <strong>Idle lanes that look like episodes.</strong> In a kernel that handles episodes in
+    blocks, a thread or lane past <code>N</code> that defaults to \(\log w = 0\) becomes an episode
+    with that log-weight. When every real log-weight is near &minus;128, that phantom outweighs the
+    whole batch by \(e^{128}\). Give idle lanes \(\log w = -\infty\): in <code>solution.cu</code>,
+    every running summary starts empty, \(\{m = -\infty, z = z_2 = a = 0\}\).
+  </li>
+  <li>
+    <strong>Merging summaries.</strong> Forgetting to rescale the running sums when the max increases
+    is the classic online-softmax bug; a test whose largest log-weights sit in the last episodes
+    catches it. And merging two <em>empty</em> summaries computes
+    \(e^{-\infty - (-\infty)} = \)<code>NaN</code>: test for an empty side first.
+  </li>
+  <li>
+    <strong>Normalizing per block.</strong> The softmax is over the whole batch. A kernel that
+    normalizes each block of episodes by its own sum returns weights that add up to the number of
+    blocks.
+  </li>
+  <li>
+    <strong>Off-by-one on lengths.</strong> Step \(t\) is real when \(t \lt L_n\). Including
+    \(t = L_n\) reads garbage; stopping at \(L_n - 1\) drops the last action, often the one that
+    ended the episode.
+  </li>
+  <li>
+    <strong>A compiled kernel tuned for the wrong shape.</strong> With
+    <code>torch.compile(dynamic=True)</code>, Inductor compiles one kernel for all shapes and tunes
+    it for the first shape it sees, here the 3 &times; 4 example. The softmax over the 32,768
+    log-weights then ran as a single program looping for about 2 ms, ten times the cost of
+    everything else. Compiling per shape fixes it; so does leaving the tiny batch-level softmax to
+    eager PyTorch (one ~10 &micro;s kernel).
+  </li>
+  <li>
+    <strong>Allocating inside <code>solve</code>.</strong> <code>cudaMalloc</code> for a scratch
+    buffer can cost more than the kernels. The CUDA solution uses a static
+    <code>__device__</code> array for its partial summaries; PyTorch allocations go through the
+    caching allocator and are cheap.
+  </li>
+  <li>
+    <strong>Gradients through the weights.</strong> In a training loop, compute the weights under
+    <code>torch.no_grad()</code> or detach them. Otherwise autograd also differentiates the
+    softmax, \(\nabla \text{weights}_n = \text{weights}_n \big(\nabla S_n - \sum_m \text{weights}_m
+    \nabla S_m\big)\), and adds the term \(-\sum_n G_n S_n \nabla \text{weights}_n\), which scales
+    with the log-likelihoods \(S_n\) themselves and has nothing to do with the policy gradient.
+    (Differentiating the self-normalized estimate \(\hat J = \sum_n \text{weights}_n G_n\) itself,
+    through the softmax, gives \(\sum_n \text{weights}_n (G_n - \hat J) \nabla S_n\): a different
+    estimator with a built-in baseline, not the one this loss defines.)
+  </li>
+</ul>

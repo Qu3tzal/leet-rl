@@ -1,0 +1,272 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: count the kernels, not the flops</summary>
+  <p>
+    The whole step is about 0.4 GFLOP, a few microseconds of work for an RTX 4090. Now count what
+    a straightforward implementation launches: every forward op, every node autograd replays
+    backwards, the norm, and the half-dozen elementwise ops of Adam. Each launch costs a few
+    microseconds no matter how little it does. At this size, launches and passes over memory
+    decide the time.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: the gradient with respect to the logits</summary>
+  <p>
+    Write \(c_b = \partial\,\text{loss} / \partial \log \pi_b(a_b)\). It is \(-r_b \hat A_b / B\) when the
+    minimum picks the unclipped term and 0 otherwise. With
+    \(\partial \log \pi(a) / \partial z_j = [j = a] - \pi_j\) and
+    \(\partial \mathcal{H}_b / \partial z_j = -\pi_j (\log \pi_j + \mathcal{H}_b)\), the gradient with respect
+    to the logits is one elementwise expression per row. Everything after it is matrix products.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: the bias is the last row of the weight matrix</summary>
+  <p>
+    In <code>params</code>, every bias directly follows its weight matrix. Append a column of ones to
+    the input of a layer, and the layer, its weight gradient and its bias gradient are each a single
+    matrix product.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: data parallelism inside the GPU</summary>
+  <p>
+    The gradient is a sum over samples. Let each thread block take a slice of the minibatch and
+    compute the full gradient of its slice, as data-parallel workers do across GPUs, then sum the
+    shards. Only the clipping norm needs the complete gradient, and it can stay on the device.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition: float64 autograd, then clipping and Adam written out as tensor
+  operations. One call issues 116 kernels and copies, each touching at most a few megabytes, and
+  its matrix products run in float64, which a GeForce card executes at 1/64 of its float32 rate.
+  A float32 version of the same thing (autograd, <code>clip_grad_norm_</code>-style clipping and
+  Adam), which we timed separately, is barely faster (about 0.9 ms against 1 ms). The arithmetic
+  is not the problem: autograd records and replays a tape of small kernels, and the optimizer
+  adds more.
+</p>
+<p>
+  The floor for the performance test (<code>B</code> = 4,096, <code>D</code> = 64,
+  <code>H</code> = 256, <code>A</code> = 16, so \(P\) = 21,009):
+</p>
+<ul>
+  <li>
+    <strong>Flops.</strong> Five products of the same size class: the trunk \(2BDH\) = 134 MFLOP,
+    the heads \(2BH(A+1)\) = 36 MFLOP, back into the trunk \(2BH(A+1)\) = 36 MFLOP, the head weight
+    gradients 36 MFLOP and \(\nabla W_1\) 134 MFLOP: 376 MFLOP, or <strong>4.6 &micro;s</strong> at ~82
+    TFLOP/s of float32 FMA.
+  </li>
+  <li>
+    <strong>Bytes.</strong> <code>obs</code> (1 MB), four length-<code>B</code> vectors, and
+    <code>params</code>, <code>adam_m</code>, <code>adam_v</code> read and written (0.5 MB): about
+    1.6 MB, <strong>1.6 &micro;s</strong> at ~1,000 GB/s.
+  </li>
+</ul>
+<p>
+  So the work itself is about 5 &micro;s, about the cost of one kernel launch plus a
+  synchronization. A good solution is judged by how few launches it needs and how little
+  intermediate data it moves.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Derive the backward pass</h3>
+<p>
+  With \(c_b\) from Hint 2 and \(k = c_e / B\), the gradients of the loss with respect to the
+  head outputs are
+</p>
+\[
+\frac{\partial\,\text{loss}}{\partial z_{bj}} = c_b \big([j = a_b] - \pi_{bj}\big) + k\, \pi_{bj} \big(\log \pi_{bj} + \mathcal{H}_b\big),
+\qquad
+\frac{\partial\,\text{loss}}{\partial V_b} = \frac{c_v}{B} (V_b - \text{returns}_b)
+\]
+<p>Then, with \(\delta z\) and \(\delta V\) those two arrays:</p>
+\[
+\nabla W_\pi = h^\top \delta z, \quad \nabla b_\pi = \textstyle\sum_b \delta z_b, \quad
+\nabla w_v = h^\top \delta V, \quad \nabla b_v = \textstyle\sum_b \delta V_b
+\]
+\[
+\delta h = \delta z\, W_\pi^\top + \delta V\, w_v^\top, \quad
+\delta\text{pre} = \delta h \odot (1 - h^2), \quad
+\nabla W_1 = \text{obs}^\top \delta\text{pre}, \quad \nabla b_1 = \textstyle\sum_b \delta\text{pre}_b
+\]
+<p>
+  Both heads feed \(\delta h\): the value loss trains the shared trunk too. The clipping
+  coefficient \(\min(1, \text{max_grad_norm} / (\lVert g \rVert + 10^{-6}))\) is a device scalar;
+  multiply by it, do not branch on it in Python (a branch needs <code>.item()</code>, a host
+  synchronization). Adam then works on the flat vectors.
+</p>
+
+<h3>2. PyTorch: one flat gradient, no syncs, one CUDA graph (<code>solution.pytorch.py</code>)</h3>
+<p>
+  The hand-written backward writes every gradient with <code>out=</code> straight into views of
+  a single flat buffer laid out like <code>params</code>, so clipping and Adam are a handful of
+  ops on three length-\(P\) vectors, with nothing concatenated. With the bias trick from Hint 3
+  (buffers <code>[obs | 1]</code> and <code>[h | 1]</code>), each layer and each weight-plus-bias
+  gradient is one <code>mm</code>; <code>log_softmax</code> keeps the softmax stable and
+  <code>tanh_backward</code> fuses \(\delta h \odot (1 - h^2)\). Run eagerly, that is about 50
+  kernels and 0.4 ms (measured separately), already 2.5&times; faster than the reference.
+</p>
+<p>
+  Each of those launches still costs more on the CPU than its kernel takes on the GPU, so the
+  step is captured once per configuration into a CUDA graph. The caller's tensors live at new
+  addresses on every call, so they are copied into the graph's static buffers and back, with
+  one <code>torch._foreach_copy_</code> each way (plus one copy of <code>obs</code> into its padded
+  buffer): a call is now a handful of launches. What remains
+  is the GPU time of the ~50 kernels inside the graph, about 150 &micro;s. cuBLAS is far from its peak on
+  these skinny shapes (one 134 MFLOP product takes 17 &micro;s), and every tiny elementwise kernel
+  costs 1&ndash;2 &micro;s even inside a graph. <code>torch.compile</code> could fuse the elementwise
+  ops, but it recompiles for every new shape and scalar, and the products would still dominate.
+</p>
+
+<h3>3. JAX: autodiff at trace time (<code>solution.jax.py</code>)</h3>
+<p>
+  In JAX the natural idiom is <code>jax.value_and_grad</code> inside <code>jit</code>. The
+  backward pass is derived when the function is traced, so the compiled program contains it and
+  nothing is recorded at run time. XLA fuses the elementwise work of the forward, the backward,
+  the clipping and Adam around the matrix products, and the step is a single dispatch. It is the
+  shortest solution. Two lessons from timing it:
+</p>
+<ul>
+  <li>
+    The float hyperparameters should be static arguments. Traced, they become fresh device
+    scalars on every call, and the call took 0.3&ndash;0.45 ms; static, it takes 0.18&ndash;0.26 ms.
+  </li>
+  <li>
+    What remains is XLA's ~25 kernels (about 75 &micro;s of GPU time, one column-sum fusion alone
+    takes 14 &micro;s) plus the gaps between them and the dispatch.
+  </li>
+</ul>
+
+<h3>4. CUDA: fused kernels, data parallelism inside the GPU (<code>solution.cu</code>)</h3>
+<p>The step becomes three kernels:</p>
+<ol>
+  <li>
+    <strong>Rows kernel.</strong> Each block takes BM = 32 rows (128 blocks at <code>B</code> =
+    4,096, one per SM) and runs the whole forward and backward pass for them: trunk, heads,
+    log-softmax, entropy, ratio, \(\delta z\), \(\delta V\), \(\delta h\), \(\delta\text{pre}\). It then
+    writes the gradient of its rows' share of the loss, a full length-\(P\) shard, to its own row
+    of a scratch buffer, plus its share of the loss. Nothing per-row ever leaves the chip.
+  </li>
+  <li>
+    <strong>Reduce kernel.</strong> This is the "all-reduce": it sums the 128 shards and the
+    squares of the result, one partial sum per block.
+  </li>
+  <li>
+    <strong>Adam kernel.</strong> Each block re-sums the few norm partials itself (no extra
+    kernel, no host round trip), clips, and updates its slice of <code>params</code>,
+    <code>adam_m</code> and <code>adam_v</code>. Block 0 also finishes the loss.
+  </li>
+</ol>
+<p>
+  Shards and a second kernel beat atomics: accumulating 128 &times; 21,009 values with
+  <code>atomicAdd</code> made the rows kernel slower (50 &micro;s instead of 38 &micro;s at the time),
+  while reading the 10.7 MB of shards back costs the reduce kernel 4 &micro;s, mostly from L2.
+</p>
+<p>
+  Inside the rows kernel, the key technique is register tiling. A loop where each thread
+  loads one value per FMA is bound by the 128 bytes per clock that shared memory (or L1) can
+  deliver to the registers, broadcasts included: 32 floats per clock against 128 FMAs. So each
+  thread computes a tile: 4 rows &times; 8 hidden columns in the trunk (12 loads for 32 FMAs) and
+  8 features &times; 8 columns for \(\nabla W_1\) (16 loads for 64 FMAs). The other details:
+</p>
+<ul>
+  <li>The head weights are staged with <code>cp.async</code> at kernel start, so their latency hides behind the trunk.</li>
+  <li><code>W1</code> goes through shared memory in chunks, with the next chunk prefetched into registers.</li>
+  <li>Odd row strides make column walks conflict-free.</li>
+  <li>The \(W_\pi\) shard is stored transposed so its stores coalesce; the reduce kernel transposes it back.</li>
+</ul>
+<p>
+  Where the remaining time goes, on the GPU, measured per phase with <code>%globaltimer</code>:
+</p>
+<ul>
+  <li>
+    The rows kernel takes about 25 &micro;s: staging 2, trunk 8, heads 4, loss 1, heads backward 3,
+    \(\nabla W_1\) and the shard stores 6.
+  </li>
+  <li>Then come the reduce (4) and Adam (2.3) kernels, about 31 &micro;s in all.</li>
+</ul>
+<p>
+  That is still 6&times; the arithmetic floor. With one block of 8 warps per SM, every phase
+  boundary (a <code>__syncthreads</code> after loads from L2) exposes its latency. The 10.7 MB of
+  shards are written once and read once. Every tile is fed through the 128-byte-per-clock path
+  described above.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test, measured on an RTX 4090 by
+  <code>scripts/validate.py</code>: typical values, with the range over six validation runs on a
+  shared machine. CUDA is the most stable. The others are bound by Python-side launch and
+  dispatch work, so they slow down whenever the CPU is busy.
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 autograd + Adam, 116 kernels)</td><td>1.0 ms (0.87&ndash;1.6)</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: hand-written backward, flat buffers, CUDA graph</td><td>0.15 ms (0.15&ndash;0.99)</td><td>~6.5&times;</td></tr>
+    <tr><td>JAX: <code>value_and_grad</code> under <code>jit</code>, static hyperparameters</td><td>0.24 ms (0.18&ndash;0.32)</td><td>~4&times;</td></tr>
+    <tr><td>CUDA: register-tiled rows kernel, reduce, Adam</td><td>0.043 ms (five runs of six; one at 0.16)</td><td>~23&times;</td></tr>
+    <tr><td>Floor (376 MFLOP at ~82 TFLOP/s, plus one launch)</td><td>~5&ndash;10 &micro;s</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The clip only removes the gradient in one direction.</strong> The surrogate is the
+    <em>minimum</em> of the clipped and unclipped terms: a sample loses its policy gradient only
+    when \(r \gt 1 + \epsilon\) with \(\hat A \gt 0\), or \(r \lt 1 - \epsilon\) with \(\hat A \lt 0\). Using
+    the maximum, or zeroing the gradient whenever the ratio leaves the range, both change the
+    update. In the example, sample 1 is outside the range but keeps its gradient.
+  </li>
+  <li>
+    <strong>The ratio factor.</strong> \(\partial (r \hat A) / \partial \log \pi = r \hat A\), not
+    \(\hat A\). The vanilla policy gradient forgets the \(r\) because it evaluates at \(r = 1\).
+  </li>
+  <li>
+    <strong>The entropy gradient</strong> is \(-\pi_j (\log \pi_j + \mathcal{H})\): dropping the
+    \(+\mathcal{H}\) term is a classic bug, and the bonus is <em>subtracted</em> from the loss.
+  </li>
+  <li>
+    <strong>The shared trunk receives both heads' gradients,</strong> and the value loss carries
+    \(\tfrac12\) here (CleanRL's convention; SB3's <code>F.mse_loss</code> does not).
+  </li>
+  <li>
+    <strong>Clipping is global and comes before Adam.</strong> Clipping each tensor separately,
+    or feeding the unclipped gradient to the moments, gives a different step. Sum versus mean over
+    the minibatch hides behind clipping whenever it is active: only the unclipped tests catch it.
+    Keep the \(10^{-6}\) of <code>clip_grad_norm_</code> in the coefficient: it only matters when
+    the gradient norm is tiny, and one test has such a gradient.
+  </li>
+  <li>
+    <strong>Adam's <code>eps</code> goes after the bias correction</strong>,
+    \(\sqrt{v} / \sqrt{1 - \beta_2^t} + \epsilon\), and the bias corrections use the current
+    step \(t\). At small \(t\), \(\sqrt{1 - \beta_2^t}\) is tiny, so both mistakes are visible.
+    The solutions compute \(1 - \beta_2^t\) in double precision on the host, because the
+    subtraction cancels digits in float32 at small \(t\). A float32 bias correction (as in
+    <code>torch.optim.Adam(fused=True)</code>) still fits the tolerance.
+  </li>
+  <li>
+    <strong>Numerics of the softmax.</strong> Subtract the row maximum and use
+    \(\log \pi = z - \operatorname{logsumexp}(z)\): logits near 100 overflow <code>exp</code>, and
+    \(\log(\operatorname{softmax}(z))\) hits \(\log 0\). In a hand-written kernel, also add
+    \(b_\pi\) after summing the \(H\) products rather than starting the accumulator from it;
+    otherwise, with logits near 100, each of the \(H\) additions rounds at that magnitude, which costs
+    ~8&times; the usual float32 error in the policy gradient (the tolerance still accepts it).
+    <code>solution.cu</code> adds the bias last; since the softmax is shift-invariant, subtracting
+    \(\max_a b_\pi\) from the bias first works too.
+  </li>
+  <li>
+    <strong>No advantage normalization here.</strong> CleanRL normalizes the advantages per
+    minibatch by default; this challenge uses them as given, so doing it is a wrong answer.
+  </li>
+  <li>
+    <strong>Performance traps:</strong>
+    <ul>
+      <li><code>.item()</code> on the norm, or any Python <code>if</code> on a device value, synchronizes the host.</li>
+      <li><code>cudaMalloc</code> on every call is slower than the whole step: reuse scratch memory.</li>
+      <li>TF32 tensor-core products are only ~1e-3 accurate, 1,000 times coarser than the tolerance allows. The runner turns TF32 off for the PyTorch and JAX matrix products; a hand-written kernel must keep its products in true float32 too.</li>
+    </ul>
+  </li>
+</ul>

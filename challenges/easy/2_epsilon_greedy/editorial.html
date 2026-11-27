@@ -1,0 +1,250 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: count bytes, not operations</summary>
+  <p>
+    A row of 18 Atari actions is 72 bytes of Q-values and 17 comparisons. The GPU can do the
+    comparisons far faster than it can fetch the bytes, so this kernel is memory-bound: its speed is
+    set by how many bytes it moves, and how efficiently. How many separate passes over memory does
+    the reference make?
+  </p>
+</details>
+<details>
+  <summary>Hint 2: a row is too short for a warp</summary>
+  <p>
+    Spreading 18 elements over the 32 lanes of a warp leaves 14 of them idle, then spends five
+    shuffle rounds combining the partial maxima. Give each thread a whole row and let it scan in registers.
+    The 32 threads of a warp then read 32 consecutive rows, which is still one contiguous block of
+    memory.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: which Q-values do you actually need?</summary>
+  <p>
+    A row whose coin says "explore" never uses its Q-values. Flip the coin first and do not load
+    them. At \(\varepsilon\) = 0.5 that skips half the rows, but memory moves in 32-byte sectors and a
+    72-byte row does not line up with them: how much traffic does skipping a row really save?
+  </p>
+</details>
+<details>
+  <summary>Hint 4: data you read only once</summary>
+  <p>
+    Every Q-value is used exactly once. The 72 MB L2 cache, meanwhile, holds lines that were just
+    written and are not yet in DRAM. What happens to them when 216 MB of Q-values stream through
+    it? PTX load instructions, which CUDA code can issue through inline assembly, accept a cache
+    eviction hint.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is already vectorized, but it is five kernels: <code>torch.argmax</code> writes
+  int64 indices, the comparison writes a mask, <code>random_actions</code> is widened to int64,
+  <code>torch.where</code> writes an int64 result, and <code>copy_</code> narrows it into the int32
+  <code>actions</code>. In all, the reference moves about 400 MB where 252 MB would do. The argmax
+  itself is the larger cost: it takes 0.49 ms of the reference's 0.58 ms, which means it reads
+  <code>q_values</code> at about 440 GB/s, under half the GPU's bandwidth. PyTorch's generic
+  reduction spreads each row over a group of lanes and combines them with shuffles, which for an
+  18-element row is mostly overhead. A hand-written warp-per-row kernel is no better (about 0.45 ms).
+</p>
+<p>
+  The floor for the performance test (<code>B</code> = 3,000,000, <code>A</code> = 18):
+</p>
+<ul>
+  <li>
+    Every row reads its uniform and writes its action: 4 + 4 bytes per row, 24 MB in all. Reading
+    every input regardless of the coin adds 216 MB of Q-values and 12 MB of random actions, for
+    252 MB, or <strong>0.25 ms</strong> at the RTX 4090's ~1,000 GB/s.
+  </li>
+  <li>
+    With the shortcut, only greedy rows need their Q-values, but DRAM is read in 32-byte sectors.
+    Rows are 72 bytes, so every 4 rows span 9 sectors: 6 belong to a single row and 3 straddle two.
+    A sector must be fetched if any row it touches acts greedily, so at \(\varepsilon\) = 0.5 that is
+    \((6 \cdot \tfrac12 + 3 \cdot \tfrac34) / 9 = 58\%\) of the sectors: 126 MB rather than half of 216.
+    Random actions are 8 per sector and almost every group of 8 rows has an explorer, so they cost
+    the full 12 MB. The total is 162 MB, a floor of <strong>0.16 ms</strong>.
+  </li>
+</ul>
+<p>
+  So no implementation can beat the reference by much more than about 3.6&times; here (only inputs
+  that happen to still sit in L2 can beat the DRAM floor). The reference is not a slow sequential
+  loop but a few vectorized passes, dominated by one inefficient reduction. The room left is fusion
+  (one pass instead of five, at full bandwidth), the data-dependent shortcut, and keeping the
+  Q-value stream from disturbing the cache. The CUDA solution reaches the 0.16 ms floor.
+</p>
+<p>
+  The performance test is far larger than any real acting batch so that memory behavior is
+  measurable. At a realistic 4,096 environments the Q-values are 295 KB and every implementation
+  finishes in a few microseconds, so what matters there is the number of kernel launches: one fused
+  kernel instead of five.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Fuse everything into one pass (PyTorch, JAX)</h3>
+<p>
+  Write the selection as whole-tensor operations and compile it. <code>torch.compile</code> turns
+  the argmax, the comparison, the select and the narrowing to int32 into a single fused kernel that
+  reads each input once. Because <code>actions.copy_</code> is inside the compiled function,
+  Inductor stores straight into <code>actions</code> rather than returning a temporary to copy. That
+  is <code>solution.pytorch.py</code>, about 2.3&times; faster than the reference and at the
+  full-read floor. Inductor also gives the Q-value load an evict-first cache hint, which step 4
+  explains. Two details matter. Use <code>dynamic=False</code>. And raise
+  <code>recompile_limit</code>: Dynamo specializes on the Python float <code>epsilon</code> as well
+  as on the shapes, and past the default limit of 8 recompilations it silently falls back to eager
+  PyTorch.
+</p>
+<p>
+  <code>solution.jax.py</code> is the same expression under <code>jax.jit</code>. XLA compiles it
+  into two kernels, a row reduction and an elementwise select, with int32 indices throughout.
+  Neither framework can skip a row: a whole-tensor program has no way to say "do not load this row".
+</p>
+
+<h3>2. One thread per short row, with vector loads (CUDA)</h3>
+<p>
+  In <code>solution.cu</code>, <code>thread_per_row</code> gives each thread one row. It scans the
+  row in registers, keeping the first maximum by comparing with a strict <code>&gt;</code>, so no
+  thread ever talks to another. Each load instruction of a warp touches 32 rows 72 bytes apart, but
+  the warp's rows form one contiguous 2,304-byte span, so the sectors one load brings into L1 serve
+  the next ones and DRAM still sees a dense stream. With <code>A</code> even, every row starts on an
+  8-byte boundary, so the scan uses <code>float2</code> loads (and <code>float4</code> when
+  <code>A</code> is a multiple of 4), halving the load instructions. In a separate benchmark that
+  reads every row (\(\varepsilon\) = 0, both kernels with the cache hint of step 4), this ran in
+  0.29 ms against 0.43 ms for one warp per row. Going further (no solution here implements it): a
+  layout in between, which spreads each row over a few lanes, coalesced better still in our
+  measurements when every row was read, but at \(\varepsilon\) = 0.5, with the shortcut of step 3,
+  it was no faster than a thread per row.
+</p>
+<p>
+  The mapping flips for long rows. With hundreds of actions, a thread per row means few threads,
+  each walking a long row, while a warp per row (<code>warp_per_row</code>, lane \(l\) reading
+  elements \(l, l + 32, \dots\)) issues 128-byte coalesced loads and has plenty of rows to keep busy.
+  In the same benchmark (216 MB of Q-values, every row read), warp-per-row was already faster at
+  <code>A</code> = 64 (0.22 ms against 0.39 ms for a thread per row), and about even at
+  <code>A</code> = 32 (0.25 ms against 0.26 ms). So
+  <code>solve</code> picks thread-per-row for <code>A</code> &le; 32 and warp-per-row above that.
+</p>
+
+<h3>3. Flip the coin first, and skip the rows that explore (CUDA)</h3>
+<p>
+  In <code>solution.cu</code>, a thread whose uniform is below \(\varepsilon\) copies its random
+  action and returns; its row is never read (in <code>warp_per_row</code>, the whole warp returns
+  and lane 0 writes the random action). That brings the kernel from 0.31 ms to 0.21 ms at
+  \(\varepsilon\) = 0.5 (from 0.28 ms to 0.16 ms with the cache hint of step 4). The
+  table below shows that the gain follows the sector model, not \(1 - \varepsilon\): skipping half
+  the rows saves only 42% of the Q-value traffic. Symmetrically, only exploring rows read their
+  random action, which matters at small \(\varepsilon\).
+</p>
+<p>
+  Because an exploring thread returns before it loads a single Q-value, the time keeps falling as
+  \(\varepsilon\) grows (second table below): 0.055 ms at \(\varepsilon\) = 0.9 and 0.013 ms at
+  \(\varepsilon\) = 1, where no Q-value is read at all.
+</p>
+
+<h3>4. Mark the Q-values evict-first (CUDA)</h3>
+<p>
+  Before every timed call the runner generates fresh inputs and copies them, so the 4090's 72 MB L2
+  is full of <em>dirty</em> lines: data just written and not yet copied back to DRAM. A kernel that
+  streams 216 MB of Q-values through L2 evicts all of them, and each eviction is a write to DRAM
+  inside the kernel's time, up to 72 MB of traffic the kernel never asked for. The same happens in an
+  agent, where the Q-network has just written <code>q_values</code>. An eviction hint fixes it. In
+  <code>solution.cu</code>, <code>evict_first_policy</code> builds a
+  <code>createpolicy.fractional.L2::evict_first</code> policy, and every Q-value is read with an
+  <code>ld.global.L2::cache_hint</code> load that carries it (inline PTX). The Q-value lines are
+  then the first that L2 drops, so they replace each other and leave the dirty lines (and the small
+  inputs that are still cached) alone.
+</p>
+<p>
+  At \(\varepsilon\) = 0.5 this takes CUDA from 0.21 ms to 0.16 ms, which is the floor. It is the
+  same hint Inductor emits, and it is why the <code>torch.compile</code> kernel reads all 252 MB
+  faster than hand-written kernels without it. The hint does not shrink the kernel's own traffic.
+  It only stops the kernel from paying for other data's write-backs, which happen later or never,
+  if that memory is overwritten first. In a separate test that cleaned L2 before each call, the
+  hint was worth only a few percent (CUDA 0.177 ms against 0.171 ms). In CUDA, keep L1's normal
+  policy: <code>__ldcs</code>, which also demotes the lines in L1, was slower than the L2-only
+  hint, because thread-per-row needs L1 to serve the sectors that one load brings in to the warp's
+  next loads.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test (\(\varepsilon\) = 0.5), measured on an RTX 4090 by
+  <code>scripts/validate.py</code>; typical values from several runs on a GPU shared with other work:</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (argmax, compare, where: five kernels)</td><td>0.58 ms</td><td>1&times;</td></tr>
+    <tr><td>JAX: <code>argmax</code> + <code>where</code> under <code>jit</code></td><td>0.41&ndash;0.46 ms</td><td>~1.3&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, one fused kernel</td><td>0.25 ms</td><td>2.3&times;</td></tr>
+    <tr><td>CUDA: thread per row, <code>float2</code> loads, exploring rows skipped, evict-first</td><td>0.16 ms</td><td>3.6&times;</td></tr>
+    <tr><td>Floor without the shortcut (252 MB at ~1,000 GB/s)</td><td>0.25 ms</td><td></td></tr>
+    <tr><td>Floor with the shortcut (162 MB at ~1,000 GB/s)</td><td>0.16 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  How the shortcut scales with \(\varepsilon\), measured on the same test shape with fresh inputs
+  for every run, as the runner does (both kernels with the evict-first hint). The floors count
+  32-byte sectors.
+</p>
+<table>
+  <thead><tr><th>\(\varepsilon\)</th><th>CUDA, no shortcut</th><th>CUDA</th><th>Bytes needed</th><th>Floor</th></tr></thead>
+  <tbody>
+    <tr><td>0</td><td>0.29 ms</td><td>0.29 ms</td><td>240 MB</td><td>0.24 ms</td></tr>
+    <tr><td>0.1</td><td>0.28 ms</td><td>0.25 ms</td><td>232 MB</td><td>0.23 ms</td></tr>
+    <tr><td>0.5</td><td>0.28 ms</td><td>0.16 ms</td><td>162 MB</td><td>0.16 ms</td></tr>
+    <tr><td>0.9</td><td>0.28 ms</td><td>0.055 ms</td><td>64 MB</td><td>0.064 ms</td></tr>
+    <tr><td>1</td><td>0.28 ms</td><td>0.013 ms</td><td>36 MB</td><td>0.036 ms</td></tr>
+  </tbody>
+</table>
+<p>
+  At \(\varepsilon\) = 0.9 and 1, CUDA beats the DRAM floor: the uniforms, the random actions and
+  the output buffer were written just before the call and are still in the 72 MB L2, where the
+  evict-first Q-value stream leaves them.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The comparison is strict.</strong> Explore when \(u \lt \varepsilon\), not
+    \(u \le \varepsilon\): a uniform exactly equal to \(\varepsilon\) acts greedily, and
+    \(\varepsilon\) = 0 never explores, even when a uniform is exactly 0.
+  </li>
+  <li>
+    <strong>Ties go to the lowest index.</strong> Exact ties are common (integer-valued Q-values,
+    or a zero-initialized head that outputs all zeros). A scan with <code>&gt;=</code> returns the last maximum. In a
+    warp reduction the lanes hold interleaved indices, so on equal values the tree must keep the
+    lower index explicitly. "Keep my own candidate" is wrong whenever the lower index lives in
+    another lane.
+  </li>
+  <li>
+    <strong>Padding and sentinels.</strong> Masked or padding lanes must read \(-\infty\). With 0,
+    an all-negative row returns a padding column. Do not start the running max at 0 or at a finite
+    "very negative" number such as <code>-1e30</code>: the inputs may be any finite float32. If the
+    sentinel is <code>-FLT_MAX</code> and the index starts at -1, a row of <code>-FLT_MAX</code>
+    values never updates it.
+  </li>
+  <li>
+    <strong>No precision shortcuts.</strong> A float16 copy overflows above 65,504 and makes huge
+    values tie. bfloat16 and TF32 collapse values that differ in the last bits. A softmax (the "argmax
+    of the policy") also turns near-ties into exact ties, because \(e^{-7.5 \times 10^{-9}}\) rounds
+    to 1 in float32. Rounding the uniforms or \(\varepsilon\) to lower precision moves the coin flip
+    for uniforms near \(\varepsilon\).
+  </li>
+  <li>
+    <strong>-0.0 equals +0.0.</strong> The usual trick for a packed integer argmax (flip the
+    bits of negative floats so integer order matches float order) ranks -0.0 below +0.0, so it
+    breaks the tie between them the wrong way. <code>torch.topk(q, 1)</code> does the same: it
+    orders by bit pattern.
+  </li>
+  <li>
+    <strong>Use the given randomness.</strong> Drawing your own uniforms or random actions inside
+    <code>solve</code> makes the result irreproducible, and the tests reject it.
+  </li>
+  <li>
+    <strong>Alignment of vector loads.</strong> Row <code>b</code> starts at byte
+    <code>4 * A * b</code>. A <code>float2</code> load of an odd-<code>A</code> row is misaligned
+    and the kernel faults. Pick the vector width from <code>A</code> (and the base pointer).
+  </li>
+  <li>
+    <strong>Performance traps.</strong> int64 temporaries in eager PyTorch, a Dynamo recompile limit
+    that silently drops back to eager, warp-per-row on short rows, and streaming read-once data
+    without an evict-first hint, which makes the kernel pay for other data's write-backs.
+  </li>
+</ul>

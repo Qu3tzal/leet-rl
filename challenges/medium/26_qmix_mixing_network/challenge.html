@@ -1,0 +1,114 @@
+<p>
+  Compute the output of a QMIX mixing network for a batch of samples. QMIX trains a team of agents
+  that each act on their own observations but share one reward. Each agent's network outputs a
+  utility \(Q_a\), and during training a <em>mixing network</em> combines the chosen utilities of
+  all agents into the team value \(Q_{tot}\), which is regressed onto TD targets. The mixer's
+  weights are not parameters: <em>hypernetworks</em> generate them from the global state \(s\), and
+  an absolute value makes them non-negative. \(Q_{tot}\) is therefore monotonic in every \(Q_a\),
+  so each agent maximizing its own \(Q_a\) also maximizes \(Q_{tot}\), and the agents can act
+  without the mixer at execution time. The mixer runs on every (episode, time step) of every
+  training batch, twice: once for the online network and once for the target network.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(agent_qs, states, hyper_w1_weight, hyper_w1_bias, hyper_b1_weight, hyper_b1_bias, hyper_wf_weight, hyper_wf_bias, v1_weight, v1_bias, v2_weight, v2_bias, q_tot, B, A, S, E)</code> with the signature unchanged</li>
+  <li>Write the team value of sample <code>b</code> into <code>q_tot[b]</code>, shape <code>[B]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  The \(B\) samples are independent (in training, \(B\) is the number of episodes times the
+  number of time steps). Sample \(b\) has the agents' Q-values \(q = \) <code>agent_qs[b]</code>
+  (\(A\) values) and the global state \(s = \) <code>states[b]</code> (a row vector of \(S\)
+  features). Every layer is stored as an <code>[in, out]</code> matrix \(W\) and a bias \(c\), and
+  computes \(s W + c\). This is the transpose of <code>torch.nn.Linear.weight</code>.
+</p>
+<table>
+  <thead><tr><th>Input</th><th>Shape</th><th>Symbol</th></tr></thead>
+  <tbody>
+    <tr><td><code>hyper_w1_weight</code>, <code>hyper_w1_bias</code></td><td><code>[S, A*E]</code>, <code>[A*E]</code></td><td>\(W_{w_1}, c_{w_1}\)</td></tr>
+    <tr><td><code>hyper_b1_weight</code>, <code>hyper_b1_bias</code></td><td><code>[S, E]</code>, <code>[E]</code></td><td>\(W_{b_1}, c_{b_1}\)</td></tr>
+    <tr><td><code>hyper_wf_weight</code>, <code>hyper_wf_bias</code></td><td><code>[S, E]</code>, <code>[E]</code></td><td>\(W_{w_f}, c_{w_f}\)</td></tr>
+    <tr><td><code>v1_weight</code>, <code>v1_bias</code></td><td><code>[S, E]</code>, <code>[E]</code></td><td>\(W_{v_1}, c_{v_1}\)</td></tr>
+    <tr><td><code>v2_weight</code>, <code>v2_bias</code></td><td><code>[E]</code>, <code>[1]</code></td><td>\(w_{v_2}, c_{v_2}\)</td></tr>
+  </tbody>
+</table>
+<p>For each sample, the hypernetworks generate the mixer's weights and biases from the state:</p>
+\[
+w_1 = \left| s\,W_{w_1} + c_{w_1} \right| \in \mathbb{R}^{A \times E}, \qquad
+b_1 = s\,W_{b_1} + c_{b_1}, \qquad
+w_f = \left| s\,W_{w_f} + c_{w_f} \right|, \qquad
+V = \mathrm{relu}\!\left(s\,W_{v_1} + c_{v_1}\right) \cdot w_{v_2} + c_{v_2}
+\]
+<p>and the mixer combines the agents' Q-values with them:</p>
+\[
+h_e = \mathrm{elu}\Big(\sum_{a=0}^{A-1} q_a \,(w_1)_{a,e} + (b_1)_e\Big), \qquad
+\text{q_tot}_b = \sum_{e=0}^{E-1} h_e \,(w_f)_e + V
+\]
+<ul>
+  <li>Column \(aE + e\) of \(W_{w_1}\) (and entry \(aE + e\) of \(c_{w_1}\)) generates
+    \((w_1)_{a,e}\), the weight from agent \(a\) to embedding unit \(e\): the
+    \([A \cdot E]\) output is read agent-major as \([A, E]\), like pymarl's
+    <code>w1.view(-1, A, E)</code>.</li>
+  <li>\(|\cdot|\) is the elementwise absolute value, applied <em>after</em> the bias is added.
+    It is what makes \(Q_{tot}\) monotonic in every \(q_a\). \(b_1\) and \(V\) may be
+    negative.</li>
+  <li>\(\mathrm{elu}(x) = x\) for \(x \gt 0\) and \(e^x - 1\) otherwise (\(\alpha = 1\)).
+    \(\mathrm{relu}(x) = \max(x, 0)\).</li>
+  <li>This is the standard single-layer-hypernetwork QMIX (pymarl's <code>QMixer</code> with
+    <code>hypernet_layers = 1</code>), with \(E\) the <code>mixing_embed_dim</code>.</li>
+</ul>
+
+<h2>Example</h2>
+<p>
+  With <code>B</code> = 2, <code>A</code> = 2, <code>S</code> = 2, <code>E</code> = 2 (columns
+  of \(W_{w_1}\) in the order \((a, e)\) = (0, 0), (0, 1), (1, 0), (1, 1)):
+</p>
+\[
+\text{agent_qs} = \begin{bmatrix} 1 & 2 \\ -1 & 0.5 \end{bmatrix}, \quad
+\text{states} = \begin{bmatrix} 1 & 0 \\ 0.5 & -1 \end{bmatrix}, \quad
+W_{w_1} = \begin{bmatrix} 0.5 & -1 & 0 & 1 \\ 1 & 0.5 & -0.5 & 0 \end{bmatrix}, \quad
+c_{w_1} = [0, 0.5, 0, -0.5]
+\]
+\[
+W_{b_1} = \begin{bmatrix} 0.25 & 0 \\ 0 & 1 \end{bmatrix}, \;
+c_{b_1} = [-1, 0], \quad
+W_{w_f} = \begin{bmatrix} 1 & 0 \\ 0 & -1 \end{bmatrix}, \;
+c_{w_f} = [0, 0.5], \quad
+W_{v_1} = \begin{bmatrix} 1 & -1 \\ 0.5 & 0.5 \end{bmatrix}, \;
+c_{v_1} = [0, 0], \quad
+w_{v_2} = [1, -0.5], \;
+c_{v_2} = [0.25]
+\]
+<pre>
+q_tot = [1.778801, -1.288885]
+</pre>
+<p>
+  For sample 0, \(w_1 = |[0.5, -0.5, 0, 0.5]|\) gives rows \([0.5, 0.5]\) (agent 0) and
+  \([0, 0.5]\) (agent 1), and \(b_1 = [-0.75, 0]\), so the pre-activation is
+  \(1 \cdot [0.5, 0.5] + 2 \cdot [0, 0.5] + [-0.75, 0] = [-0.25, 1.5]\) and
+  \(h = [e^{-0.25} - 1, 1.5] = [-0.221199, 1.5]\). With \(w_f = [1, 0.5]\) and
+  \(V = \mathrm{relu}([1, -1]) \cdot [1, -0.5] + 0.25 = 1.25\):
+  \(-0.221199 + 0.75 + 1.25 = 1.778801\). In sample 1 both pre-activations are negative
+  (\([-1.375, -1.5]\)), so both units take elu's exponential branch.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>B</code> &le; 262,144, 1 &le; <code>A</code> &le; 32, 1 &le; <code>S</code> &le; 1,024 and 1 &le; <code>E</code> &le; 64</li>
+  <li>All tensors are float32 and contiguous (row-major); values are finite, of the magnitudes produced by standard initializations and Q-networks</li>
+  <li>Accumulate in float32 or better: TF32 matrix products are not accurate enough</li>
+  <li>Performance is measured with <code>B</code> = 131,072, <code>A</code> = 8, <code>S</code> = 128, <code>E</code> = 32</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1803.11485">QMIX: Monotonic Value Function Factorisation for Deep Multi-Agent Reinforcement Learning, Rashid et al. (2018)</a></li>
+  <li><a href="https://arxiv.org/abs/2003.08839">Monotonic Value Function Factorisation for Deep Multi-Agent Reinforcement Learning, Rashid et al. (2020), the extended JMLR version</a></li>
+  <li><a href="https://arxiv.org/abs/1609.09106">HyperNetworks, Ha, Dai and Le (2016)</a></li>
+  <li><a href="https://arxiv.org/abs/1902.04043">The StarCraft Multi-Agent Challenge, Samvelyan et al. (2019)</a>, the benchmark QMIX is usually trained on</li>
+  <li><a href="https://arxiv.org/abs/2102.03479">Rethinking the Implementation Tricks and Monotonicity Constraint in Cooperative Multi-Agent Reinforcement Learning, Hu et al. (2021)</a></li>
+  <li><a href="https://github.com/oxwhirl/pymarl">pymarl</a>: <code>src/modules/mixers/qmix.py</code> is the reference implementation of the mixer</li>
+</ul>

@@ -8,7 +8,6 @@ from .challenge_base import SCALAR_TYPES, TENSOR_TYPES
 # language -> (starter override file, file name the solution is saved and run as)
 LANGUAGES = {
     "pytorch": ("starter.pytorch.py", "solution.py"),
-    "triton": ("starter.triton.py", "solution.py"),
     "cuda": ("starter.cu", "solution.cu"),
     "jax": ("starter.jax.py", "solution.py"),
 }
@@ -20,8 +19,8 @@ def _tensor_names(signature, directions=("in", "out", "inout")):
     return [n for n, (t, d) in signature.items() if t in TENSOR_TYPES and d in directions]
 
 
-def _comment(names, what):
-    return f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} {what}"
+def _comment(names, one, many):
+    return f"{', '.join(names)} {f'is {one}' if len(names) == 1 else f'are {many}'}"
 
 
 def _python_params(signature, skip_out=False):
@@ -44,17 +43,7 @@ def pytorch(signature):
     names = _tensor_names(signature)
     return (
         "import torch\n\n\n"
-        f"# {_comment(names, 'tensors on the GPU')}\n"
-        f"{_python_def(_python_params(signature))}\n"
-        "    pass\n"
-    )
-
-
-def triton(signature):
-    names = _tensor_names(signature)
-    return (
-        "import torch\nimport triton\nimport triton.language as tl\n\n\n"
-        f"# {_comment(names, 'tensors on the GPU')}\n"
+        f"# {_comment(names, 'a tensor on the GPU', 'tensors on the GPU')}\n"
         f"{_python_def(_python_params(signature))}\n"
         "    pass\n"
     )
@@ -85,7 +74,7 @@ def cuda(signature):
         one_line = "\n".join(lines)
     return (
         "".join(f"#include <{h}>\n" for h in headers)
-        + f"\n// {_comment(_tensor_names(signature), 'device pointers')}\n"
+        + f"\n// {_comment(_tensor_names(signature), 'a device pointer', 'device pointers')}\n"
         + one_line
         + "\n"
     )
@@ -106,14 +95,15 @@ def jax(signature):
     return (
         ("from functools import partial\n\n" if static else "")
         + "import jax\nimport jax.numpy as jnp\n\n\n"
-        + f"# {_comment(ins, 'arrays on the GPU')}; return {', '.join(outs)}\n"
+        + f"# {_comment(ins, 'an array on the GPU', 'arrays on the GPU')}; "
+        + f"return {', '.join(outs)}\n"
         + f"{decorator}\n"
         + f"{_python_def(params, f' -> {returns}:')}\n"
         + "    pass\n"
     )
 
 
-GENERATORS = {"pytorch": pytorch, "triton": triton, "cuda": cuda, "jax": jax}
+GENERATORS = {"pytorch": pytorch, "cuda": cuda, "jax": jax}
 
 
 def starters(signature, folder=None):

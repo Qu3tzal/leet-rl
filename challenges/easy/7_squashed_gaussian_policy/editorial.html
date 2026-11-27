@@ -1,0 +1,199 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what does the Gaussian term actually need?</summary>
+  <p>
+    The density is evaluated at the very sample you just drew, \(u = \mu + \sigma\varepsilon\), so
+    \((u - \mu)/\sigma\) is the noise itself. The Gaussian term is
+    \(-\tfrac12\varepsilon^2 - \ell - \tfrac12\log 2\pi\): no \(u\), no division, nothing to lose
+    to rounding.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: try u = 10 in float32</summary>
+  <p>
+    \(\tanh(10) = 1 - 4 \times 10^{-9}\), which float32 cannot tell apart from 1, so
+    \(1 - \tanh^2 u\) is 0 and its log is \(-\infty\). Rewrite it without the subtraction:
+    \(1 - \tanh^2 u = 1/\cosh^2 u = 4 e^{-2|u|} / (1 + e^{-2|u|})^2\). Take the log of that.
+  </p>
+</details>
+<details>
+  <summary>Hint 3: count the passes over memory</summary>
+  <p>
+    Written one tensor operation at a time, every intermediate (\(\ell\), \(\sigma\), \(u\),
+    \(\tanh u\), each piece of the log-density) is a full <code>[B, D]</code> tensor written to and
+    read back from memory. A row of <code>D</code> = 64 values fits in registers: read the three
+    inputs once, write the actions once, and sum the row before it ever leaves the chip.
+  </p>
+</details>
+<details>
+  <summary>Hint 4: one exponential, two outputs</summary>
+  <p>
+    With \(q = e^{-2|u|}\), both \(\tanh|u| = (1 - q)/(1 + q)\) and
+    \(\log(1 - \tanh^2 u) = 2(\log 2 - |u| - \log(1 + q))\) follow, and \(q \in (0, 1]\) cannot
+    overflow.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference is the definition written as plain tensor operations in float64: 29 kernels,
+  each reading and writing full <code>[B, D]</code> float64 intermediates. Float64 doubles the
+  bytes of every intermediate, and a GeForce card like the RTX 4090 runs float64 arithmetic at 1/64
+  of its float32 rate, so <code>exp</code>, <code>tanh</code> and <code>log1p</code> in double
+  precision are not free either. Even in float32, the same math as separate operations is 24
+  kernels, nearly all of them full passes over 67 MB tensors.
+</p>
+<p>
+  The floor is set by memory. The performance test reads <code>mean</code>, <code>log_std</code>
+  and <code>noise</code> (3 &times; 262,144 &times; 64 &times; 4 bytes = 201 MB) and writes
+  <code>actions</code> (67 MB) and <code>log_probs</code> (1 MB): 269 MB, or <strong>0.27 ms</strong>
+  at the RTX 4090's ~1,000 GB/s. The arithmetic is about twenty flops and four special-function
+  instructions (two <code>exp</code>, one <code>log</code>, one reciprocal) per element: 0.4 GFLOP
+  and 67 million special-function operations in total, on the order of 10 &micro;s of compute. So
+  the kernel is memory-bound by a wide margin, and the goal is one pass. A plain <code>torch.addcmul</code> that reads three tensors of this size and
+  writes one takes 0.30 ms on this GPU, which is the floor that can actually be reached.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Float32 and the stable identities (eager PyTorch)</h3>
+<p>
+  Float64 is not needed for correctness: with the two identities (the Gaussian term through
+  \(\varepsilon\), the log-Jacobian through \(e^{-2|u|}\)), every float32 term is accurate to a few
+  ulp, and the row sum of 64 terms adds only a few more. The same operations in float32 eager
+  PyTorch take 3.2 ms, about 3&times; faster than the reference, but they are still 24 kernels,
+  each a full pass over memory.
+</p>
+
+<h3>2. Let the compiler fuse it (PyTorch, JAX)</h3>
+<p>
+  <code>solution.pytorch.py</code> wraps exactly that math in <code>torch.compile</code>. Inductor
+  emits two kernels: a tiny reduction for \(\sum_d (\log s_d + \tfrac12\log 2\pi)\), which is the
+  same for every row, and one reduction kernel that loads a row of the three inputs, computes
+  everything in registers, stores the actions (the <code>copy_</code> into the output buffer is
+  folded in) and stores the row sum. That is one pass over memory, within 10% of the achievable floor.
+</p>
+<p>
+  One compiler setting matters here. With <code>dynamic=True</code>, a single kernel serves every
+  shape, but Inductor picks its launch configuration (block sizes, warps) from the first shape it
+  compiles. In a submission that is the 2 &times; 2 example, and the same kernel then takes
+  0.44 ms on the performance test instead of 0.33 ms. The solution therefore compiles per shape
+  (<code>dynamic=False</code>), which costs about half a second for each new shape, and raises
+  <code>torch._dynamo.config.recompile_limit</code> from its default of 8 to more than the number
+  of test shapes. With <code>fullgraph=True</code>, the ninth shape would otherwise fail with
+  <code>FailOnRecompileLimitHit</code>. Without <code>fullgraph</code>, every shape after the
+  eighth would silently run in eager mode.
+</p>
+<p>
+  <code>solution.jax.py</code> is the same math under <code>jax.jit</code>, which compiles per
+  shape anyway: XLA builds one multi-output fusion that reads the inputs once and writes both the
+  actions and the row sums, plus two tiny kernels on <code>[D]</code> and <code>[B]</code> vectors
+  for the constant. It ends up slightly behind the other solutions.
+</p>
+
+<h3>3. A hand-written fused kernel (CUDA)</h3>
+<p>
+  <code>solution.cu</code> uses one warp per row: lane \(l\) handles dimensions \(l, l + 32,
+  \dots\), so each load instruction of a warp covers 32 consecutive floats, and the row sum is a
+  five-step <code>__shfl_xor_sync</code> butterfly with no shared memory or atomics. The lane loop
+  stops at <code>D</code>, so any <code>D</code> up to 256 works without padding. The grid is
+  capped at eight blocks per SM and each warp loops over rows, so the per-block setup is paid once
+  for many rows: scale and bias sit in shared memory, reused by every row the block visits, and
+  each lane precomputes its share of the per-dimension constant once and starts every row's
+  accumulator from it, so the reduction adds the constants for free.
+</p>
+<p>
+  Per element, \(q = e^{-2|u|}\) is computed once and serves both outputs (Hint 4):
+  \((1 - q)/(1 + q)\), with the sign put back by <code>copysignf</code>, is the \(\tanh u\) of the
+  action, and <code>log1pf(q)</code> gives the log-Jacobian. The Gaussian term uses the noise
+  directly. The kernel runs within 10% of the measured floor, as the compiled PyTorch solution
+  does: nothing is left but the memory traffic.
+</p>
+
+<h2>Performance</h2>
+<p>
+  Median of 15 runs of the performance test through the runner (as <code>scripts/validate.py</code>
+  times them), typical of several runs, measured on an RTX 4090:
+</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64, 29 kernels)</td><td>10.0 ms (10&ndash;13 ms across runs)</td><td>1&times;</td></tr>
+    <tr><td>PyTorch eager, float32 (24 kernels, not a solution file)</td><td>3.2 ms</td><td>3.2&times;</td></tr>
+    <tr><td>JAX: <code>jit</code>, one multi-output fusion</td><td>0.45&ndash;0.50 ms</td><td>~21&times;</td></tr>
+    <tr><td>PyTorch: <code>torch.compile</code>, per-shape kernels (2 per call)</td><td>0.33 ms</td><td>30&times;</td></tr>
+    <tr><td>CUDA: one warp per row, shuffle reduction</td><td>0.33 ms</td><td>31&times;</td></tr>
+    <tr><td>One <code>addcmul</code> over the same bytes (achievable floor)</td><td>0.30 ms</td><td></td></tr>
+    <tr><td>Bandwidth floor (269 MB at ~1,000 GB/s)</td><td>0.27 ms</td><td></td></tr>
+  </tbody>
+</table>
+<p>
+  Float64 and the reference's extra kernels account for about 3&times; of the speedup (the float32
+  eager row). Fusing everything into one pass over memory accounts for the remaining 10&times;. The two
+  fastest solutions, CUDA and compiled PyTorch, are within 10% of what a plain three-input,
+  one-output elementwise kernel achieves, so there is nothing left to optimize but the bytes
+  themselves.
+</p>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>The \(+10^{-6}\) inside the log.</strong> CleanRL computes
+    \(\log(s(1 - \tanh^2 u) + 10^{-6})\) and Stable-Baselines3 \(\log(1 - \tanh^2 u + 10^{-6})\).
+    That caps \(-\log(1 - \tanh^2 u)\) at 13.8 nats, while the truth at \(|u| = 20\) is 38.6, so
+    \(\log\pi\) is underestimated by about 25 nats for every saturated dimension. The entropy
+    bonus then treats saturated actions as far more random than they are, exactly when it should
+    push back. Even at \(|u| = 4\) the error is \(7 \times 10^{-4}\) per dimension.
+  </li>
+  <li>
+    <strong>The exact formula in float32.</strong> \(\log(1 - \tanh^2 u)\) is \(-\infty\) once
+    \(|u| \gt 9\) or so. Below that it is finite but loses more digits to cancellation the larger
+    \(|u|\) gets: \(3 \times 10^{-4}\) nats of error at \(|u| = 5\), tenths of a nat near
+    \(|u| = 9\). Patching only the infinite case is not enough. Clamping \(1 - \tanh^2 u\)
+    away from zero is the same mistake as the fudge.
+  </li>
+  <li>
+    <strong>Recomputing \((u - \mu)/\sigma\).</strong>
+    <code>torch.distributions.Normal(mean, std).log_prob(u)</code> does exactly that, in float32.
+    With the original SAC's \(\log\sigma_{\min} = -20\), \(\sigma \approx 2 \times 10^{-9}\) and
+    \(\mu + \sigma\varepsilon\) rounds to \(\mu\): the \(-\tfrac12\varepsilon^2\) term vanishes.
+  </li>
+  <li>
+    <strong>Recovering \(u\) from the action.</strong> Evaluating the density of the final action
+    (for example with a <code>TransformedDistribution</code>) inverts it with
+    \(\operatorname{atanh}\), which is infinite at saturation. Keep the pre-squash \(u\).
+  </li>
+  <li>
+    <strong>The log-std convention.</strong> This challenge uses a hard clamp, as in the original
+    SAC code, Spinning Up and Stable-Baselines3. CleanRL instead maps \(\tanh(\texttt{log_std})\)
+    onto \([\ell_{\min}, \ell_{\max}]\), a different (smooth) parameterization that gives different
+    numbers.
+  </li>
+  <li>
+    <strong>The scale term.</strong> \(-\sum_d \log s_d\) does not change any gradient, and
+    Spinning Up and Stable-Baselines3 drop it because they rescale actions outside the policy. It
+    is still part of the density of the action sent to the environment, and it is part of the
+    output here.
+  </li>
+  <li>
+    <strong>Padded columns in a tiled kernel.</strong> Loading padded columns as 0 does not make
+    their terms 0: the clamp turns \(\ell = 0\) into \(\ell_{\max}\) when \(\ell_{\max} \lt 0\).
+    A kernel that pads <code>D</code> up to a power-of-two block must mask the terms before the
+    row sum. The CUDA solution never pads: each lane's loop stops at <code>D</code>.
+  </li>
+  <li>
+    <strong>Overflow at large \(|u|\).</strong> The constraints allow \(|u|\) up to about 79, and
+    \(e^{2|u|}\) overflows float32 once \(|u| \gt 44.4\). So
+    \(\log(1 + e^{-2u})\) without the absolute value gives \(+\infty\) for
+    \(u \lt -44\), and \(\tanh u = (e^{2u} - 1)/(e^{2u} + 1)\) gives NaN for \(u \gt 44\).
+    Always exponentiate \(-2|u|\).
+  </li>
+  <li>
+    <strong>Fast-math <code>tanh</code>.</strong> The hardware <code>tanh.approx.f32</code>
+    instruction is accurate only to about \(10^{-5}\): its worst relative error, measured over every
+    float32 up to 20 on an RTX 4090, is \(1.1 \times 10^{-5}\), about 90 times float32's machine
+    epsilon. Multiplied by an <code>action_scale</code> of up to 10, that exceeds the tolerance on
+    actions, and the <code>__expf</code> and <code>__logf</code> intrinsics add error of their own.
+    Derive \(\tanh\) from the same \(e^{-2|u|}\) instead: it is accurate and reuses the
+    exponential.
+  </li>
+</ul>
