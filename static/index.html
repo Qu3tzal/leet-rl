@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LeetRL</title>
+  <!-- Only scripts from this server and the CDN may run, whatever the statements contain. -->
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self' https://cdnjs.cloudflare.com; worker-src 'self'">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Challenge list -->
+  <div id="list-view" hidden>
+    <header class="list-header">
+      <a class="logo" href="/challenges">LeetRL</a>
+      <span class="gpu-badge"><span class="gpu-dot"></span><span class="gpu-name"></span></span>
+    </header>
+    <p class="tagline">Optimized implementations of the reinforcement learning algorithms people actually run. Each challenge is one hot path, checked against a reference and timed on your GPU.</p>
+    <nav class="tabs"><span class="tab active">Challenges</span></nav>
+    <div class="list-toolbar">
+      <h1>Challenges <span id="progress"></span></h1>
+      <div class="filters">
+        <input id="search" type="search" placeholder="Search challenges..." autocomplete="off">
+        <button class="pill active" data-filter="all">All</button>
+        <button class="pill" data-filter="easy">Easy</button>
+        <button class="pill" data-filter="medium">Medium</button>
+        <button class="pill" data-filter="hard">Hard</button>
+      </div>
+    </div>
+    <div id="topics" class="topics"></div>
+    <div id="grid"></div>
+  </div>
+
+  <!-- Single challenge -->
+  <div id="challenge-view" hidden>
+    <header class="topbar">
+      <a class="logo" href="/challenges">LeetRL</a>
+      <div class="topbar-center">
+        <span class="gpu-badge"><span class="gpu-dot"></span><span class="gpu-name"></span></span>
+        <select id="language" title="Language"></select>
+        <button id="run" class="btn btn-run" title="Run the example test (Ctrl+Enter)">&#9654; Run</button>
+        <button id="submit" class="btn btn-submit" title="Run all tests and time the solution (Ctrl+Shift+Enter)">&#128640; Submit</button>
+        <button id="stop" class="btn btn-stop" hidden>&#9632; Stop</button>
+      </div>
+      <span class="logo topbar-balance" aria-hidden="true">LeetRL</span>
+    </header>
+    <main class="workspace">
+      <section class="panel description" id="left">
+        <div class="chips">
+          <button class="chip chip-blue active" data-tab="description">Description</button>
+          <button class="chip chip-blue" data-tab="editorial">Editorial</button>
+          <button class="chip chip-blue" data-tab="submissions">Submissions</button>
+        </div>
+        <div id="tab-description">
+          <h1 id="title"></h1>
+          <div id="meta"></div>
+          <div id="statement" class="statement"></div>
+        </div>
+        <div id="tab-editorial" hidden>
+          <div id="hints" class="statement"></div>
+          <div id="editorial-gate" class="gate">
+            <p>The rest of the editorial explains the optimized approach step by step and includes
+              working solutions. Worth a real attempt first: the speedup is the lesson.</p>
+            <button class="btn btn-reveal" id="reveal">Show the full editorial</button>
+          </div>
+          <div id="editorial-body" hidden>
+            <div id="editorial" class="statement"></div>
+            <div id="solutions"></div>
+          </div>
+        </div>
+        <div id="tab-submissions" hidden></div>
+      </section>
+      <div class="splitter splitter-x" id="split-x"></div>
+      <section class="right">
+        <div class="panel editor-panel">
+          <div class="panel-bar">
+            <span id="filename"></span>
+            <span class="spacer"></span>
+            <button class="chip chip-blue chip-mono" id="reset" title="Restore the starter code">&#8634; Reset</button>
+            <span id="version"></span>
+          </div>
+          <div id="editor"></div>
+        </div>
+        <div class="splitter splitter-y" id="split-y"></div>
+        <div class="panel console-panel" id="console-panel">
+          <div class="panel-bar">
+            <span>Console Output</span>
+            <span class="spacer"></span>
+            <button class="plain" id="copy">Copy</button>
+          </div>
+          <div id="console"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.2/min/vs/loader.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+<p>
+  Compute Generalized Advantage Estimation (GAE) over a batch of rollouts. After every rollout, PPO,
+  A2C and most other actor-critic methods turn the collected rewards and the critic's value
+  predictions into <em>advantages</em> (how much better each action was than expected) and
+  <em>returns</em> (the critic's regression targets). Rollouts are stored time-major: element
+  <code>[t, n]</code> is step <code>t</code> of environment <code>n</code>.
+</p>
+
+<h2>Implementation Requirements</h2>
+<ul>
+  <li>Implement <code>solve(rewards, values, dones, last_values, advantages, returns, gamma, lam, T, N)</code> with the signature unchanged</li>
+  <li>Write the advantages into <code>advantages</code> and the returns into <code>returns</code>, both of shape <code>[T, N]</code></li>
+  <li>Use only native features of the selected framework; external libraries are not permitted</li>
+</ul>
+
+<h2>Definition</h2>
+<p>
+  <code>dones[t, n] = 1</code> means the episode of environment <code>n</code> ended with step
+  <code>t</code>: the next state is terminal, so its value is not bootstrapped (the next row belongs
+  to a new episode). <code>last_values[n]</code> is the value of the state reached after the final
+  step, written \(V_T\) below. Writing \(m_t = 1 - \text{dones}_t\), for every environment:
+</p>
+
+\[
+\delta_t = r_t + \gamma \, m_t \, V_{t+1} - V_t
+\]
+
+\[
+A_t = \delta_t + \gamma \lambda \, m_t \, A_{t+1}, \qquad A_T = 0
+\]
+
+\[
+\text{returns}_t = A_t + V_t
+\]
+
+<p>
+  Unrolled, \(A_t = \sum_{k \ge 0} (\gamma\lambda)^k \delta_{t+k}\) up to the end of the episode:
+  \(\lambda = 0\) gives the one-step TD error and \(\lambda = 1\) the Monte Carlo return minus
+  \(V_t\).
+</p>
+
+<h2>Example</h2>
+<p>
+  With <code>T</code> = 3, <code>N</code> = 2, <code>gamma</code> = 0.5, <code>lam</code> = 0.5 and
+  <code>last_values</code> = [0.5, 1.0]:
+</p>
+
+\[
+\text{rewards} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 1 \end{bmatrix}, \quad
+\text{values} = \begin{bmatrix} 0.5 & 1 \\ 0.5 & 1 \\ 0.5 & 1 \end{bmatrix}, \quad
+\text{dones} = \begin{bmatrix} 0 & 0 \\ 0 & 1 \\ 0 & 0 \end{bmatrix}
+\]
+
+\[
+\text{advantages} = \begin{bmatrix} 0.734375 & -0.5 \\ -0.0625 & 0 \\ 0.75 & 0.5 \end{bmatrix}, \quad
+\text{returns} = \begin{bmatrix} 1.234375 & 0.5 \\ 0.4375 & 1 \\ 1.25 & 1.5 \end{bmatrix}
+\]
+
+<p>
+  In environment 1 the episode ends at <code>t</code> = 1, so \(\delta_1 = 1 - 1 = 0\) ignores
+  \(V_2\), and \(A_0 = \delta_0 = 0 + 0.5 \cdot 1 - 1 = -0.5\) does not see \(A_1\) at all.
+</p>
+
+<h2>Constraints</h2>
+<ul>
+  <li>1 &le; <code>T</code> &le; 8,192 and 1 &le; <code>N</code> &le; 65,536</li>
+  <li>0 &le; <code>gamma</code> &le; 1, 0 &le; <code>lam</code> &le; 1, and \(\gamma\lambda \le 0.99\) unless <code>T</code> &le; 64</li>
+  <li><code>rewards</code>, <code>values</code> and <code>last_values</code> are float32; <code>dones</code> is uint8 (0 or 1)</li>
+  <li>Performance is measured with <code>T</code> = 1,024, <code>N</code> = 16,384, <code>gamma</code> = 0.99, <code>lam</code> = 0.95</li>
+</ul>
+
+<h2>References</h2>
+<ul>
+  <li><a href="https://arxiv.org/abs/1506.02438">High-Dimensional Continuous Control Using Generalized Advantage Estimation, Schulman et al. (2015)</a></li>
+  <li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms, Schulman et al. (2017)</a></li>
+</ul>

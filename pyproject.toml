@@ -1,0 +1,17 @@
+[project]
+name = "leetrl"
+version = "0.1.0"
+description = "LeetCode-style challenges for optimized reinforcement learning implementations"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+# Editorial solutions and starters are standalone scripts the runner executes.
+per-file-ignores = { "challenges/*/*/solution/*" = ["E501"] }
+
+[tool.ruff.lint.isort]
+known-first-party = ["core"]

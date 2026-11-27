@@ -1,0 +1,113 @@
+<h2>Hints</h2>
+<details>
+  <summary>Hint 1: what is actually sequential?</summary>
+  <p>
+    The TD errors \(\delta_t\) depend only on inputs, so all \(T \times N\) of them can be computed
+    at once. Only the recurrence \(A_t = \delta_t + \gamma\lambda m_t A_{t+1}\) runs backwards in
+    time, and it is independent across environments.
+  </p>
+</details>
+<details>
+  <summary>Hint 2: count the kernel launches</summary>
+  <p>
+    A Python loop over <code>T</code> that issues several tensor operations per step launches
+    thousands of tiny kernels. Each launch costs a few microseconds no matter how little it does.
+    How much data does the whole problem actually move, and how long does that take at your GPU's
+    memory bandwidth?
+  </p>
+</details>
+<details>
+  <summary>Hint 3: one thread, one environment</summary>
+  <p>
+    Give each thread one environment and let it walk its rollout from <code>t = T - 1</code> down to
+    0, carrying \(A_{t+1}\) and \(V_{t+1}\) in registers. Because the data is time-major, the threads
+    of a warp read consecutive addresses at every step.
+  </p>
+</details>
+
+<h2>Why the reference is slow</h2>
+<p>
+  The reference walks backwards through time with about ten small tensor operations per step, all
+  in float64. For <code>T</code> = 1,024 that is over 10,000 kernel launches, each touching only
+  16,384 numbers. The GPU spends nearly all its time waiting for the next launch.
+</p>
+<p>
+  The work itself is tiny: every input is read once and every output written once, which is
+  \(4 + 4 + 1\) bytes in and \(4 + 4\) bytes out per element, or 272 MB for the performance test.
+  At the RTX 4090's ~1,000 GB/s that is a <strong>0.27 ms</strong> floor. GAE is memory-bound, so
+  the goal is one pass over memory with nothing else in the way.
+</p>
+
+<h2>Approach</h2>
+<h3>1. Separate the parallel work from the sequential work (PyTorch)</h3>
+<p>
+  Compute every TD error in a couple of vectorized operations, written straight into
+  <code>advantages</code>, then run the recurrence in place with one fused
+  <code>addcmul_</code> per step. That cuts the per-step cost from about ten launches to one, about
+  7&times; faster than the reference. It is still bounded by launch overhead, about 5 &micro;s per step.
+</p>
+
+<h3>2. One kernel: one thread per environment (Triton, CUDA)</h3>
+<p>
+  Move the time loop inside the kernel. Each thread owns one environment and keeps the running
+  advantage and the next value in registers, so intermediate results never touch memory. The time-major
+  layout means that at every step, a warp's 32 threads load 32 consecutive floats: perfectly
+  coalesced.
+</p>
+<p>
+  The catch is parallelism: 16,384 environments is only 16,384 threads, a small fraction of what
+  the GPU can keep resident, so there are too few warps to hide memory latency by switching
+  between them. The fix is <em>instruction-level</em> parallelism. The loads of step \(t\) do not
+  depend on the carried advantage, so several steps' loads can be in flight at once: unroll the
+  loop in CUDA (with <code>__restrict__</code> so the compiler knows stores cannot alias loads), or
+  pipeline it with <code>tl.range(..., num_stages=4)</code> in Triton. Giving each Triton thread
+  several environments (128 per single-warp program) adds still more independent loads. Both
+  kernels land within 30% of the bandwidth floor.
+</p>
+
+<h3>3. When environments are few: a parallel scan (JAX)</h3>
+<p>
+  Each step is an affine map \(x \mapsto \delta_t + c_t x\) with \(c_t = \gamma\lambda m_t\), and
+  \(A_t\) is the composition of the maps of steps \(t, \dots, T-1\) applied to 0. Composition is
+  associative, so <code>jax.lax.associative_scan</code> computes all of them in
+  \(O(\log T)\) depth. This matters when <code>N</code> is small and <code>T</code> is huge, where
+  one thread per environment leaves the GPU almost idle. The hard challenge
+  <em>Long-Horizon GAE</em> is built around exactly that case.
+</p>
+
+<h2>Performance</h2>
+<p>Median of 15 runs of the performance test, measured on an RTX 4090:</p>
+<table>
+  <thead><tr><th>Implementation</th><th>Time</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>Reference (float64 loop, ~10 ops per step)</td><td>35.8 ms</td><td>1&times;</td></tr>
+    <tr><td>PyTorch: vectorized TD errors + one fused op per step</td><td>5.1 ms</td><td>7&times;</td></tr>
+    <tr><td>JAX: associative scan</td><td>0.9&ndash;1.8 ms</td><td>~25&times;</td></tr>
+    <tr><td>Triton: one program per 128 environments, pipelined loads</td><td>0.34 ms</td><td>105&times;</td></tr>
+    <tr><td>CUDA: one thread per environment, unrolled</td><td>0.32 ms</td><td>112&times;</td></tr>
+    <tr><td>Bandwidth floor (272 MB at ~1,000 GB/s)</td><td>0.27 ms</td><td></td></tr>
+  </tbody>
+</table>
+
+<h2>Pitfalls</h2>
+<ul>
+  <li>
+    <strong>Off-by-one on <code>dones</code>.</strong> Here <code>dones[t]</code> masks the bootstrap
+    <em>from</em> step <code>t</code>. CleanRL stores "the observation at <code>t</code> starts a new
+    episode" and therefore masks with <code>dones[t + 1]</code>. Mixing the two conventions leaks
+    value across episode boundaries; a functional test with a large <code>last_values</code> catches it.
+  </li>
+  <li>
+    <strong>The mask appears twice.</strong> It stops both the value bootstrap in \(\delta_t\) and the
+    advantage carry. Dropping it from either one is a classic bug.
+  </li>
+  <li>
+    <strong>Returns are <code>A + V</code>,</strong> not discounted reward sums. That makes them the
+    TD(\(\lambda\)) targets for the value function.
+  </li>
+  <li>
+    <strong>Index arithmetic.</strong> <code>t * N + n</code> reaches 2<sup>29</sup> at the largest
+    allowed shapes. That still fits in an <code>int</code>, but use <code>size_t</code> anyway when
+    rollouts can be larger.
+  </li>
+</ul>
